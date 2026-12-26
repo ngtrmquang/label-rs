@@ -1,16 +1,168 @@
+<div align="center">
+
+<img src="assets/logo.png" width="88" height="88" alt="label-rs logo">
+
 # label-rs
 
-Fast, lightweight native desktop YOLO bounding-box labeling & review studio written in **Rust** (`egui` + `eframe`), with a **Dynamic Class Manager**, **1-Click Presets**, **Video Frame Propagation**, and strict **Roboflow / Ultralytics YOLOv8–YOLOv11** import & export compatibility.
+A lightweight, blazing-fast native desktop YOLO bounding-box annotation and review studio, written 100% in **Rust**.
 
-## Highlights
-- **Dynamic Class Manager:** Add, rename, delete, recolor, reorder, or change/swap class IDs (automatically updates all boxes across all loaded frames).
-- **Auto Shortcuts & Quick Search (`>9` classes):** Automatically binds `1`–`9` to the top 9 classes, plus instant class search (`/` -> type -> `Enter`) for large schemas like `COCO-80`.
-- **1-Click Built-in & Custom Presets:** Switch instantly between **Futsal (3)**, **Football 7v7 (4)**, **Traffic (8)**, **COCO-80 (80)**, or save your own custom presets.
-- **High-Speed Video Frame Labeling:**
-  - **Undo & Redo:** `Ctrl + Z` and `Ctrl + Y` / `Ctrl + Shift + Z`
-  - **Copy & Paste Boxes:** `Ctrl + C` (selected box, or entire frame if none selected) and `Ctrl + V` (pastes at exact coordinates on next frames)
-  - **Copy from Previous Frame:** 1-click **`Copy Prev [B]`** button or press `B`
-  - **Raw Image Peek:** Hold **`Tab`** (or toggle the Eye button on the right tool rail) to hide all boxes temporarily and inspect the raw frame for missed small objects
-  - **Quick Confirm:** Press **`Enter`** (or click **`OK [Enter]`** on the floating mini-bar) to confirm & deselect after drawing or resizing
-- **OS-Level Persistent Settings:** Global settings (`dark_mode`, `touchpad_pan`, `Recent Projects`, `Custom Presets`) are stored in the OS config folder (`%APPDATA%\label-rs\config.json` on Windows, `~/.config/label-rs/config.json` on Linux, `~/Library/Application Support/label-rs/config.json` on macOS).
-- **Crash-Safe Dual Auto-Save (`Ctrl + S`):** Atomically saves project workspace state (`.label_rs_workspace.json`) alongside live YOLO `.txt` label files under `labels/`.
+Label, inspect, and review image datasets and consecutive video frames with full **Roboflow** & **Ultralytics YOLOv8 / YOLOv11** compatibility.
+
+[![License](https://img.shields.io/github/license/ngtrmquang/label-rs?color=f0f0f0&labelColor=555555)](https://github.com/ngtrmquang/label-rs/blob/main/LICENSE) [![Release](https://img.shields.io/github/v/release/ngtrmquang/label-rs?color=f0f0f0&labelColor=555555)](https://github.com/ngtrmquang/label-rs/releases)
+
+</div>
+
+---
+
+## Why label-rs?
+
+Web-based annotation tools lag on 1080p/4K frames and require constant uploading, while older desktop tools feel clunky and slow. **label-rs** brings a modern, Roboflow-inspired studio straight to your Windows desktop with native GPU performance.
+
+- **Single lightweight executable** — built with pure Rust (`egui` / `eframe`), ~4.7 MB binary on Windows, no Electron, no Python runtime, no WebView bloat
+- **Instant 1080p / 4K frame switching** — multi-threaded background neighbor prefetching with a 512 MB LRU GPU texture cache so navigating frames feels instantaneous
+- **Built for real datasets** — supports any custom YOLO class schema with 1-click presets, live auto-save, and direct Roboflow / Ultralytics export
+- **Laptop & desktop friendly** — full touchpad 2-finger pan, pinch-to-zoom, interactive zoom scrollbars, and 1-finger Hand tool
+
+## Features
+
+### Dynamic Class Manager & Presets
+
+- **Full CRUD Class Editor** — add, rename, delete, recolor (live RGB color picker), reorder (`Up` / `Dn`), or change/swap class IDs directly inside the app
+- **Automatic Dataset Synchronization** — changing, swapping, or compacting (`0..N-1`) class IDs automatically updates all bounding boxes across every loaded frame
+- **Auto Shortcuts (`1`–`9`) & Quick Search (`/`)** — first 9 classes bind automatically to keys `1`–`9`, with an instant quick-find box (`/` → type → `Enter`) for large schemas with >9 classes (such as `COCO-80`)
+- **1-Click Built-in & Custom Presets** — switch instantly between **Futsal (3)**, **Football 7v7 / 11v11 (4)**, **Traffic / Street (8)**, **COCO-80 (80)**, or save your own reusable presets
+- **Auto `data.yaml` Detection** — automatically loads class names from an existing `data.yaml` when opening a dataset folder, and preserves any unknown class IDs found in `.txt` files
+
+### Fast Labeling & Video Frame Workflow
+
+- **Smooth Zoom & Pan** — cursor-anchored zoom (`15%`–`4000%`) with crisp nearest-neighbor pixel magnification for tiny objects, interactive horizontal/vertical scrollbars, **2-finger touchpad pan**, pinch-to-zoom, and a dedicated **Pan / Hand tool (`P`)**
+- **Overlap-Aware Selection & 8-Way Resize** — clicking overlapping boxes automatically selects the smallest box first; drag interior to move or drag 8 handles to resize
+- **Floating Confirm Bar (`Enter`)** — adjust a newly drawn box, switch its class, copy, delete, or click **OK [Enter]** (or press `Enter`) to confirm and exit selection cleanly
+- **Undo & Redo** — full per-frame history (`Ctrl + Z` / `Ctrl + Y` / `Ctrl + Shift + Z`)
+- **Copy / Paste & Video Propagation** — copy a selected box or an entire frame (`Ctrl + C` / `Ctrl + V`), or click **Copy Prev [B]** to copy all boxes from the previous frame in one click
+- **Raw Image Peek (`Hold Tab`)** — hold `Tab` (or toggle the Eye icon) to temporarily hide all boxes and inspect the raw frame for missed objects
+- **Spotlight Focus (`H`) & Clean Labels (`L`)** — dims the area around the active box so small targets stand out clearly, with dashed full-canvas draw crosshairs
+
+### Persistence & Roboflow Export
+
+- **Crash-Safe Dual Save (`Ctrl + S`)** — every edit automatically saves both `.label_rs_workspace.json` (atomic write storing review badges, active frame, and class schema) and live YOLO `.txt` label files under `labels/`
+- **OS-Level Settings & Recent Projects** — global preferences (`Dark / Light` mode, touchpad mode, display toggles, custom presets, and **Recent Projects**) are saved to `%APPDATA%\label-rs\config.json`
+- **One-Click Roboflow / Ultralytics Export** — export **All images** or **Reviewed only** into `images/`, `labels/` (normalized 6-decimal `[0.0, 1.0]` `.txt`, including empty `.txt` files for 0-object background frames), and root `data.yaml`
+
+## Screenshots
+
+| Home (Dark) | Home (Light) |
+|:-:|:-:|
+| ![Home (Dark)](assets/screenshot_home.png) | ![Home (Light)](assets/screenshot_home_light.png) |
+
+| Drawing Boxes & Crosshairs | Spotlight Focus & Confirm Bar |
+|:-:|:-:|
+| ![Drawing Boxes & Crosshairs](assets/screenshot_canvas_annotate.png) | ![Spotlight Focus & Confirm Bar](assets/screenshot_canvas_edit.png) |
+
+| Dynamic Class Manager & Presets | Roboflow / YOLO Export |
+|:-:|:-:|
+| ![Dynamic Class Manager & Presets](assets/screenshot_class_manager.png) | ![Roboflow / YOLO Export](assets/screenshot_export.png) |
+
+## Keyboard Shortcuts
+
+| Key | Action |
+|-----|--------|
+| `1` – `9` | Assign class to selected box, or set active drawing class |
+| `/` | Quick-search classes (ideal for >9 classes like COCO-80) |
+| `W` / `V` / `P` | Draw Box / Select & Edit / Pan (Hand) tool |
+| `Enter` / `Esc` | Confirm selected box & deselect / Cancel active action |
+| `Delete` / `Backspace` | Delete selected bounding box |
+| `Ctrl + Z` | Undo last box action on current frame |
+| `Ctrl + Y` / `Ctrl + Shift + Z` | Redo undone action |
+| `Ctrl + C` / `Ctrl + V` | Copy selected box (or full frame if none selected) / Paste |
+| `B` | Copy all bounding boxes from the previous frame |
+| `Hold Tab` | Temporarily hide all boxes to inspect the raw image |
+| `A` / `D` or `←` / `→` | Previous / Next frame |
+| `R` | Mark frame as **Reviewed** and jump to next unreviewed frame |
+| `Ctrl + S` | Save all progress (`.label_rs_workspace.json` + YOLO `.txt` labels) |
+| `F` / `0` | Reset zoom and pan to fit frame |
+| `L` / `H` / `T` | Toggle All Labels / Spotlight Focus / Dark-Light Mode |
+
+## Getting Started
+
+### Download
+
+Grab the latest Windows binary from [**Releases**](https://github.com/ngtrmquang/label-rs/releases):
+
+| Platform | File |
+|----------|------|
+| Windows (x64) | `label-rs.exe` |
+
+### First Launch
+
+1. Download and run `label-rs.exe` — no installation required.
+2. Click **Open Dataset Folder** (or drag-and-drop a folder, images, or `data.yaml` directly onto the window). Matching YOLO `.txt` labels load automatically from the same directory or a sibling `labels/` folder.
+3. Pick a built-in **Preset** (`Futsal`, `Football 7v7`, `Traffic`, `COCO-80`) or click **Classes** to customize your own class list.
+4. Draw or adjust bounding boxes, press `Enter` to confirm, and press `R` to mark frames **Reviewed** and advance to the next unreviewed frame.
+5. Click **Export YOLO** to generate a Roboflow / Ultralytics upload-ready dataset folder (`images/`, `labels/`, `data.yaml`).
+
+> [!TIP]
+> Labeling consecutive video frames? Press `B` (**Copy Prev**) on each new frame to pull all bounding boxes from the previous frame, then nudge only the objects that moved.
+
+## Troubleshooting
+
+### Windows shows "Windows protected your PC" (SmartScreen)
+Because `label-rs` is an unsigned open-source binary, Windows Defender SmartScreen may warn you on first launch:
+1. Click **More info** → **Run anyway**.
+2. Alternatively, right-click `label-rs.exe` → **Properties** → check **Unblock** at the bottom → **Apply** → **OK**.
+
+### Touchpad scrolling zooms instead of panning (or vice versa)
+- Click the mode pill in the bottom-left corner of the canvas to switch between **Touchpad: 2-Finger Pan** (2-finger swipe pans, pinch/`Ctrl + scroll` zooms) and **Mouse: Wheel Zoom** (scroll wheel zooms, drag scrollbars or hold `Space` / right-click / tool `P` to pan).
+
+### Existing YOLO `.txt` labels show placeholder names (`class_0`, `class_1`, ...)
+- Either place your dataset's `data.yaml` inside the dataset root folder before opening, or click **Classes → Import data.yaml...** (or pick a matching **Preset**) to apply real class names immediately.
+
+## Tech Stack
+
+| Layer | Technology |
+|-------|-----------|
+| Language | [Rust](https://www.rust-lang.org/) (Edition 2021) |
+| GUI Framework | [egui / eframe](https://github.com/emilk/egui) (`glow`) |
+| Image Decoding | [image](https://github.com/image-rs/image) (`zune-jpeg`, `png`) |
+| Native Dialogs | [rfd](https://github.com/PolyMeilex/rfd) |
+| Serialization | [serde](https://serde.rs/) + [serde_json](https://github.com/serde-rs/json) |
+| Windows Icon Resource | `build.rs` + `windres` (`.ico`) & `eframe` embedded PNG |
+
+## Development
+
+### Prerequisites
+
+- [Rust toolchain](https://rustup.rs/) (stable)
+- Windows 10/11 (x64)
+
+### Setup
+
+```powershell
+# Clone the repository
+git clone https://github.com/ngtrmquang/label-rs.git
+cd label-rs
+
+# Run unit tests
+cargo test
+
+# Run in development mode
+cargo run
+
+# Build optimized release binary
+cargo build --release
+```
+
+The compiled executable will be located at `target\release\label-rs.exe`.
+
+## Roadmap (In Progress)
+
+- [ ] **YOLO Auto-Labeling** — pre-label the current frame or batch-label an entire dataset using local YOLOv8 / YOLOv11 (`.pt` / `.onnx`) models with automatic class mapping and confidence thresholds
+- [ ] **macOS & Linux Support** — native builds and pre-built release binaries for macOS and Linux
+
+## Contributing
+
+Contributions are welcome! Feel free to open an [issue](https://github.com/ngtrmquang/label-rs/issues) or submit a pull request.
+
+## License
+
+[MIT](LICENSE) &copy; [ngtrmquang](https://github.com/ngtrmquang)
