@@ -1,8 +1,8 @@
 [package]
-name = "futsal-annotator"
-version = "0.2.0"
+name = "label-rs"
+version = "0.1.0"
 edition = "2021"
-description = "Fast native Roboflow-style bounding-box annotation & review tool for Futsal (ball, goalkeeper, player)"
+description = "Fast native YOLO bounding-box labeling & review desktop app with Dynamic Class Manager and Roboflow compatibility"
 
 [dependencies]
 eframe = { version = "0.29.1", default-features = false, features = [
@@ -17,7 +17,7 @@ rfd = "0.15.4"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 
-# Optimize image decoding crates even in dev builds so 1080p/4K frame loading is instant during `cargo run`
+# Optimize image decoding crates even in dev builds for instant 1080p/4K frame loading
 [profile.dev.package.image]
 opt-level = 3
 
@@ -36,7 +36,6 @@ opt-level = 3
 [profile.dev.package.miniz_oxide]
 opt-level = 3
 
-# Minimal binary size + peak runtime performance for release builds
 [profile.release]
 opt-level = 3
 lto = true

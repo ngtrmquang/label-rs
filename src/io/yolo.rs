@@ -1,10 +1,9 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::model::{
-    BBox, DataYamlVerification, DataYamlVerificationKind, FutsalClass, MIN_NORM_SPAN,
-};
+use crate::model::{BBox, ClassDef, MIN_NORM_SPAN};
+use crate::presets::palette_color;
 
 /// Locates a matching `<stem>.txt` YOLO annotation file for `image_path` across standard layouts:
 /// 1. Same directory (`dir/frame_01.jpg` -> `dir/frame_01.txt`)
@@ -12,6 +11,10 @@ use crate::model::{
 /// 3. Nested `labels/` subdirectory (`dir/frame_01.jpg` -> `dir/labels/frame_01.txt`)
 pub fn find_matching_label_path(image_path: &Path) -> Option<PathBuf> {
     let stem = image_path.file_stem()?.to_str()?;
+    // Never treat YOLO `classes.txt` as an image annotation if an image happens to be named `classes.jpg`
+    if stem.eq_ignore_ascii_case("classes") {
+        return None;
+    }
     let label_filename = format!("{stem}.txt");
 
     let same_dir = image_path.with_file_name(&label_filename);
@@ -48,13 +51,8 @@ pub fn find_matching_label_path(image_path: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Parses a normalized YOLO `.txt` label file.
-/// Missing or empty files return `Ok((vec![], 0))`.
-/// Unknown/dropped class IDs (such as legacy `referee`) and invalid lines are skipped safely.
-pub fn parse_yolo_label_file(
-    label_path: &Path,
-    remap_table: Option<&[Option<FutsalClass>]>,
-) -> Result<(Vec<BBox>, usize), String> {
+/// Parses a normalized YOLO `.txt` label file with arbitrary dynamic `u32` class IDs.
+pub fn parse_yolo_label_file(label_path: &Path) -> Result<(Vec<BBox>, usize), String> {
     if !label_path.exists() {
         return Ok((Vec::new(), 0));
     }
@@ -62,14 +60,10 @@ pub fn parse_yolo_label_file(
     let content = fs::read_to_string(label_path)
         .map_err(|e| format!("Failed to read {}: {e}", label_path.display()))?;
 
-    Ok(parse_yolo_label_str(&content, remap_table))
+    Ok(parse_yolo_label_str(&content))
 }
 
-/// Parses normalized YOLO `.txt` content from a string slice.
-pub fn parse_yolo_label_str(
-    content: &str,
-    remap_table: Option<&[Option<FutsalClass>]>,
-) -> (Vec<BBox>, usize) {
+pub fn parse_yolo_label_str(content: &str) -> (Vec<BBox>, usize) {
     let mut boxes = Vec::new();
     let mut skipped = 0usize;
 
@@ -85,18 +79,7 @@ pub fn parse_yolo_label_str(
             continue;
         }
 
-        let Ok(raw_id) = parts[0].parse::<usize>() else {
-            skipped += 1;
-            continue;
-        };
-
-        let class_opt = if let Some(remap) = remap_table {
-            remap.get(raw_id).copied().flatten()
-        } else {
-            u8::try_from(raw_id).ok().and_then(FutsalClass::from_id)
-        };
-
-        let Some(class) = class_opt else {
+        let Ok(class_id) = parts[0].parse::<u32>() else {
             skipped += 1;
             continue;
         };
@@ -112,7 +95,7 @@ pub fn parse_yolo_label_str(
         };
 
         let candidate = BBox {
-            class,
+            class_id,
             x_center: xc,
             y_center: yc,
             width: w,
@@ -131,11 +114,19 @@ pub fn parse_yolo_label_str(
 
 /// Formats bounding boxes strictly into Roboflow-compatible normalized YOLO format:
 /// `<class_id> <x_center> <y_center> <width> <height>` (clamped to `[0.0, 1.0]`, 6 decimal places).
-pub fn format_yolo_labels(boxes: &[BBox]) -> (String, usize) {
+/// When `valid_ids` is `Some`, filters out boxes referencing deleted class IDs.
+pub fn format_yolo_labels(boxes: &[BBox], valid_ids: Option<&HashSet<u32>>) -> (String, usize) {
     let mut out = String::new();
     let mut skipped = 0usize;
 
     for bbox in boxes {
+        if let Some(allowed) = valid_ids {
+            if !allowed.contains(&bbox.class_id) {
+                skipped += 1;
+                continue;
+            }
+        }
+
         let Some(clean) = bbox.sanitized() else {
             skipped += 1;
             continue;
@@ -158,26 +149,45 @@ pub fn format_yolo_labels(boxes: &[BBox]) -> (String, usize) {
             continue;
         }
 
-        let line = format!("{} {:.6} {:.6} {} {}\n", clean.class.id(), xc, yc, w_fmt, h_fmt);
+        let line = format!("{} {:.6} {:.6} {} {}\n", clean.class_id, xc, yc, w_fmt, h_fmt);
         out.push_str(&line);
     }
 
     (out, skipped)
 }
 
-/// Generates the root `data.yaml` file required for Roboflow YOLOv8 / YOLOv11 upload (3 futsal classes).
-pub fn generate_roboflow_data_yaml() -> String {
-    concat!(
-        "train: ./images\n",
-        "val: ./images\n",
-        "\n",
-        "nc: 3\n",
-        "names: ['ball', 'goalkeeper', 'player']\n"
+/// Generates a Roboflow & Ultralytics YOLOv8/YOLOv11 compatible `data.yaml` from dynamic `classes`.
+pub fn generate_roboflow_data_yaml(classes: &[ClassDef]) -> String {
+    if classes.is_empty() {
+        return "train: ./images\nval: ./images\n\nnc: 1\nnames: ['object']\n".to_string();
+    }
+
+    let max_id = classes.iter().map(|c| c.id).max().unwrap_or(0);
+    let mut by_id: BTreeMap<u32, &str> = BTreeMap::new();
+    for c in classes {
+        by_id.insert(c.id, c.name.as_str());
+    }
+
+    let nc = (max_id + 1) as usize;
+    let mut quoted_names = Vec::with_capacity(nc);
+    for id in 0..=max_id {
+        let raw_name = by_id
+            .get(&id)
+            .copied()
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("unused_{id}"));
+        let escaped = raw_name.replace('\'', "''");
+        quoted_names.push(format!("'{escaped}'"));
+    }
+
+    format!(
+        "train: ./images\nval: ./images\n\nnc: {}\nnames: [{}]\n",
+        nc,
+        quoted_names.join(", ")
     )
-    .to_string()
 }
 
-/// Searches `dir` and up to two parent directories for an existing `data.yaml`.
+/// Searches `dir` and up to two parent directories for an existing `data.yaml` (or `classes.txt`).
 pub fn find_nearby_data_yaml(dir: &Path) -> Option<PathBuf> {
     let mut cursor = Some(dir);
     for _ in 0..3 {
@@ -193,84 +203,23 @@ pub fn find_nearby_data_yaml(dir: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Loads and verifies an existing `data.yaml` against the 3-class Futsal schema:
-/// `0: ball`, `1: goalkeeper`, `2: player`.
-pub fn load_and_verify_data_yaml(path: &Path) -> Result<DataYamlVerification, String> {
+/// Parses class definitions directly from an existing YOLO `data.yaml` file.
+pub fn load_classes_from_data_yaml(path: &Path) -> Result<Vec<ClassDef>, String> {
     let content = fs::read_to_string(path)
         .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
-    Ok(verify_data_yaml_str(path.to_path_buf(), &content))
+    let classes = parse_classes_from_data_yaml_str(&content);
+    if classes.is_empty() {
+        return Err(format!(
+            "No valid `names` list or mapping found in {}.",
+            path.display()
+        ));
+    }
+    Ok(classes)
 }
 
-pub fn verify_data_yaml_str(path: PathBuf, content: &str) -> DataYamlVerification {
-    let (nc, names) = parse_data_yaml_fields(content);
-
-    if names.is_empty() {
-        return DataYamlVerification {
-            path,
-            nc,
-            names,
-            kind: DataYamlVerificationKind::Mismatch {
-                reason: "Could not find `names` list or mapping in data.yaml.".to_string(),
-            },
-        };
-    }
-
-    let exact_names = names.len() == FutsalClass::CANONICAL_NAMES.len()
-        && names
-            .iter()
-            .zip(FutsalClass::CANONICAL_NAMES.iter())
-            .all(|(loaded, expected)| loaded.trim().eq_ignore_ascii_case(expected));
-
-    let nc_matches = nc.map(|n| n == 3).unwrap_or(true);
-
-    if exact_names && nc_matches {
-        return DataYamlVerification {
-            path,
-            nc,
-            names,
-            kind: DataYamlVerificationKind::ExactMatch,
-        };
-    }
-
-    // Support remapping datasets that have different ordering or an extra `referee` class to drop
-    let remap_table: Vec<Option<FutsalClass>> =
-        names.iter().map(|n| FutsalClass::from_name(n)).collect();
-
-    if remap_table.iter().any(|m| m.is_some()) {
-        let dropped_names: Vec<String> = names
-            .iter()
-            .zip(remap_table.iter())
-            .filter_map(|(name, mapped)| if mapped.is_none() { Some(name.clone()) } else { None })
-            .collect();
-
-        return DataYamlVerification {
-            path,
-            nc,
-            names,
-            kind: DataYamlVerificationKind::Remappable {
-                remap_table,
-                dropped_names,
-            },
-        };
-    }
-
-    let reason = format!(
-        "Expected nc=3, names=['ball', 'goalkeeper', 'player'], found nc={:?}, names={:?}",
-        nc, names
-    );
-
-    DataYamlVerification {
-        path,
-        nc,
-        names,
-        kind: DataYamlVerificationKind::Mismatch { reason },
-    }
-}
-
-fn parse_data_yaml_fields(content: &str) -> (Option<usize>, Vec<String>) {
-    let mut nc: Option<usize> = None;
+pub fn parse_classes_from_data_yaml_str(content: &str) -> Vec<ClassDef> {
     let mut list_names: Vec<String> = Vec::new();
-    let mut keyed_names: BTreeMap<usize, String> = BTreeMap::new();
+    let mut keyed_names: BTreeMap<u32, String> = BTreeMap::new();
 
     let mut in_names_block = false;
     let mut collecting_flow_brackets = false;
@@ -305,8 +254,11 @@ fn parse_data_yaml_fields(content: &str) -> (Option<usize>, Vec<String>) {
                 }
                 continue;
             } else if let Some((k, v)) = trimmed.split_once(':') {
-                if let Ok(idx) = k.trim().parse::<usize>() {
-                    keyed_names.insert(idx, unquote_yaml_scalar(v.trim()));
+                if let Ok(idx) = k.trim().parse::<u32>() {
+                    let name = unquote_yaml_scalar(v.trim());
+                    if !name.is_empty() {
+                        keyed_names.insert(idx, name);
+                    }
                     continue;
                 }
             }
@@ -319,9 +271,7 @@ fn parse_data_yaml_fields(content: &str) -> (Option<usize>, Vec<String>) {
         if let Some((key, val)) = trimmed.split_once(':') {
             let key = key.trim();
             let val = val.trim();
-            if key == "nc" {
-                nc = val.parse::<usize>().ok();
-            } else if key == "names" {
+            if key == "names" {
                 if val.is_empty() {
                     in_names_block = true;
                 } else if let Some(after_open) = val.strip_prefix('[') {
@@ -337,15 +287,18 @@ fn parse_data_yaml_fields(content: &str) -> (Option<usize>, Vec<String>) {
         }
     }
 
-    if list_names.is_empty() && !keyed_names.is_empty() {
-        if let Some(&max_key) = keyed_names.keys().next_back() {
-            for idx in 0..=max_key {
-                list_names.push(keyed_names.remove(&idx).unwrap_or_default());
-            }
-        }
+    if !list_names.is_empty() {
+        list_names
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| ClassDef::new(i as u32, name, palette_color(i)))
+            .collect()
+    } else {
+        keyed_names
+            .into_iter()
+            .map(|(id, name)| ClassDef::new(id, name, palette_color(id as usize)))
+            .collect()
     }
-
-    (nc, list_names)
 }
 
 fn strip_yaml_comment(line: &str) -> &str {
@@ -387,58 +340,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_three_futsal_classes_and_skips_legacy_referee() {
-        let raw = "\
-0 0.500000 0.250000 0.040000 0.060000
-1 0.980000 0.500000 0.200000 0.400000
-2 0.300000 0.400000 0.100000 0.200000 0.92
-3 0.500000 0.500000 0.100000 0.100000
-2 0.500000 0.500000 0.000000 0.100000
-";
-        let (boxes, skipped) = parse_yolo_label_str(raw, None);
-        assert_eq!(boxes.len(), 3);
-        assert_eq!(skipped, 2); // legacy class 3 (referee) + zero-width box
+    fn dynamic_data_yaml_roundtrips_arbitrary_classes() {
+        let classes = vec![
+            ClassDef::new(0, "car", [59, 130, 246]),
+            ClassDef::new(1, "motorbike", [204, 255, 0]),
+            ClassDef::new(2, "pedestrian", [230, 0, 92]),
+        ];
+        let yaml = generate_roboflow_data_yaml(&classes);
+        assert!(yaml.contains("nc: 3"));
+        assert!(yaml.contains("names: ['car', 'motorbike', 'pedestrian']"));
 
-        assert_eq!(boxes[0].class, FutsalClass::Ball);
-        assert_eq!(boxes[1].class, FutsalClass::Goalkeeper);
-        assert!((boxes[1].x_center - 0.94).abs() < 1e-5);
-        assert!((boxes[1].width - 0.12).abs() < 1e-5);
-        assert_eq!(boxes[2].class, FutsalClass::Player);
+        let parsed = parse_classes_from_data_yaml_str(&yaml);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].name, "car");
+        assert_eq!(parsed[1].name, "motorbike");
+        assert_eq!(parsed[2].name, "pedestrian");
     }
 
     #[test]
-    fn formats_strict_six_decimals_and_empty_backgrounds() {
-        let (empty_txt, skipped_empty) = format_yolo_labels(&[]);
-        assert!(empty_txt.is_empty());
-        assert_eq!(skipped_empty, 0);
-
-        let b = BBox::from_corners_norm(FutsalClass::Player, 0.1, 0.2, 0.14, 0.26).unwrap();
-        let (txt, skipped) = format_yolo_labels(&[b]);
+    fn parses_high_class_ids_for_coco80() {
+        let raw = "32 0.500000 0.250000 0.040000 0.060000\n79 0.300000 0.400000 0.100000 0.200000\n";
+        let (boxes, skipped) = parse_yolo_label_str(raw);
         assert_eq!(skipped, 0);
-        assert_eq!(txt, "2 0.120000 0.230000 0.040000 0.060000\n");
-    }
-
-    #[test]
-    fn verifies_exact_futsal_yaml_and_remaps_four_class_yaml() {
-        let exact = generate_roboflow_data_yaml();
-        let rep = verify_data_yaml_str(PathBuf::from("data.yaml"), &exact);
-        assert!(matches!(rep.kind, DataYamlVerificationKind::ExactMatch));
-
-        // 4-class football YAML with `referee` -> remaps ball/goalkeeper/player and drops referee
-        let legacy = "nc: 4\nnames: ['ball', 'player', 'goalkeeper', 'referee']\n";
-        let rep2 = verify_data_yaml_str(PathBuf::from("data.yaml"), legacy);
-        match rep2.kind {
-            DataYamlVerificationKind::Remappable {
-                remap_table,
-                dropped_names,
-            } => {
-                assert_eq!(remap_table[0], Some(FutsalClass::Ball));
-                assert_eq!(remap_table[1], Some(FutsalClass::Player));
-                assert_eq!(remap_table[2], Some(FutsalClass::Goalkeeper));
-                assert_eq!(remap_table[3], None);
-                assert_eq!(dropped_names, vec!["referee".to_string()]);
-            }
-            other => panic!("Expected Remappable, got {other:?}"),
-        }
+        assert_eq!(boxes.len(), 2);
+        assert_eq!(boxes[0].class_id, 32);
+        assert_eq!(boxes[1].class_id, 79);
     }
 }

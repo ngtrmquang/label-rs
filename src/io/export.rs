@@ -3,16 +3,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::io::yolo::{format_yolo_labels, generate_roboflow_data_yaml};
-use crate::model::{ExportFilter, ImageEntry};
+use crate::model::{ClassDef, ExportFilter, ImageEntry};
 
-/// Options controlling a Roboflow YOLOv8 / YOLOv11 export run.
 #[derive(Debug, Clone)]
 pub struct ExportOptions {
     pub output_dir: PathBuf,
     pub filter: ExportFilter,
 }
 
-/// Summary statistics returned after completing a Roboflow export.
 #[derive(Debug, Clone)]
 pub struct ExportSummary {
     pub output_dir: PathBuf,
@@ -22,19 +20,17 @@ pub struct ExportSummary {
     pub skipped_corrupt_boxes: usize,
 }
 
-/// Exports the Futsal dataset into a clean Roboflow-ready folder hierarchy:
-/// ```text
-/// <output_dir>/
-/// ├── data.yaml     (nc: 3, names: ['ball', 'goalkeeper', 'player'])
-/// ├── images/
-/// │   └── <original_filename>.jpg
-/// └── labels/
-///     └── <original_stem>.txt
-/// ```
+/// Exports the dataset with the active dynamic `classes` into a Roboflow-ready folder structure:
+/// `images/`, `labels/`, and root `data.yaml`.
 pub fn export_for_roboflow(
     entries: &[ImageEntry],
+    classes: &[ClassDef],
     options: &ExportOptions,
 ) -> Result<ExportSummary, String> {
+    if classes.is_empty() {
+        return Err("Define at least 1 class before exporting.".to_string());
+    }
+
     let selected: Vec<&ImageEntry> = entries
         .iter()
         .filter(|entry| match options.filter {
@@ -61,6 +57,7 @@ pub fn export_for_roboflow(
     fs::create_dir_all(&labels_dir)
         .map_err(|e| format!("Failed to create {}: {e}", labels_dir.display()))?;
 
+    let valid_ids: HashSet<u32> = classes.iter().map(|c| c.id).collect();
     let mut used_stems_lower: HashSet<String> = HashSet::with_capacity(selected.len());
     let mut exported_images = 0usize;
     let mut exported_boxes = 0usize;
@@ -94,7 +91,7 @@ pub fn export_for_roboflow(
             })?;
         }
 
-        let (label_content, skipped) = format_yolo_labels(&entry.boxes);
+        let (label_content, skipped) = format_yolo_labels(&entry.boxes, Some(&valid_ids));
         skipped_corrupt_boxes += skipped;
 
         let valid_lines = label_content.lines().count();
@@ -115,7 +112,7 @@ pub fn export_for_roboflow(
     }
 
     let data_yaml_path = options.output_dir.join("data.yaml");
-    fs::write(&data_yaml_path, generate_roboflow_data_yaml())
+    fs::write(&data_yaml_path, generate_roboflow_data_yaml(classes))
         .map_err(|e| format!("Failed writing {}: {e}", data_yaml_path.display()))?;
 
     Ok(ExportSummary {
@@ -172,70 +169,57 @@ fn same_file_path(a: &Path, b: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{BBox, FutsalClass, ReviewStatus};
+    use crate::model::{BBox, ReviewStatus};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
-    fn exports_futsal_roboflow_structure_and_empty_background_txt() {
+    fn exports_dynamic_classes_roboflow_bundle() {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let base = std::env::temp_dir().join(format!("futsal_test_{nonce}"));
-        let src_dir = base.join("src_imgs");
-        let out_dir = base.join("roboflow_out");
+        let base = std::env::temp_dir().join(format!("label_rs_exp_{nonce}"));
+        let src_dir = base.join("src");
+        let out_dir = base.join("out");
         fs::create_dir_all(&src_dir).unwrap();
 
-        let img1 = src_dir.join("futsal_0001.jpg");
-        let img2 = src_dir.join("futsal_0002.jpg");
-        let img3 = src_dir.join("futsal_0003.jpg");
-        fs::write(&img1, b"fake_jpeg_1").unwrap();
-        fs::write(&img2, b"fake_jpeg_2").unwrap();
-        fs::write(&img3, b"fake_jpeg_3").unwrap();
+        let img1 = src_dir.join("traffic_01.jpg");
+        let img2 = src_dir.join("traffic_02.jpg");
+        fs::write(&img1, b"jpg1").unwrap();
+        fs::write(&img2, b"jpg2").unwrap();
+
+        let classes = vec![
+            ClassDef::new(0, "car", [59, 130, 246]),
+            ClassDef::new(1, "motorbike", [204, 255, 0]),
+        ];
 
         let mut e1 = ImageEntry::new(
             img1,
-            "futsal_0001.jpg".into(),
-            "futsal_0001.jpg".into(),
+            "traffic_01.jpg".into(),
+            "traffic_01.jpg".into(),
             None,
-            vec![
-                BBox {
-                    class: FutsalClass::Ball,
-                    x_center: 0.5,
-                    y_center: 0.5,
-                    width: 0.02,
-                    height: 0.03,
-                },
-                BBox {
-                    class: FutsalClass::Player,
-                    x_center: 0.2,
-                    y_center: 0.2,
-                    width: 0.0,
-                    height: 0.1,
-                },
-            ],
+            vec![BBox {
+                class_id: 1,
+                x_center: 0.5,
+                y_center: 0.5,
+                width: 0.1,
+                height: 0.2,
+            }],
         );
         e1.status = ReviewStatus::Reviewed;
 
         let mut e2 = ImageEntry::new(
             img2,
-            "futsal_0002.jpg".into(),
-            "futsal_0002.jpg".into(),
+            "traffic_02.jpg".into(),
+            "traffic_02.jpg".into(),
             None,
             vec![],
         );
         e2.status = ReviewStatus::Reviewed;
 
-        let e3 = ImageEntry::new(
-            img3,
-            "futsal_0003.jpg".into(),
-            "futsal_0003.jpg".into(),
-            None,
-            vec![],
-        );
-
-        let summary = export_for_roboflow(
-            &[e1, e2, e3],
+        let sum = export_for_roboflow(
+            &[e1, e2],
+            &classes,
             &ExportOptions {
                 output_dir: out_dir.clone(),
                 filter: ExportFilter::ReviewedOnly,
@@ -243,20 +227,13 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(summary.exported_images, 2);
-        assert_eq!(summary.exported_boxes, 1);
-        assert_eq!(summary.empty_background_images, 1);
-        assert_eq!(summary.skipped_corrupt_boxes, 1);
-
-        let lbl1 = fs::read_to_string(out_dir.join("labels/futsal_0001.txt")).unwrap();
-        assert_eq!(lbl1, "0 0.500000 0.500000 0.020000 0.030000\n");
-
-        let lbl2 = fs::read_to_string(out_dir.join("labels/futsal_0002.txt")).unwrap();
-        assert_eq!(lbl2, "");
+        assert_eq!(sum.exported_images, 2);
+        assert_eq!(sum.exported_boxes, 1);
+        assert_eq!(sum.empty_background_images, 1);
 
         let yaml = fs::read_to_string(out_dir.join("data.yaml")).unwrap();
-        assert!(yaml.contains("names: ['ball', 'goalkeeper', 'player']"));
-        assert!(yaml.contains("nc: 3"));
+        assert!(yaml.contains("nc: 2"));
+        assert!(yaml.contains("names: ['car', 'motorbike']"));
 
         let _ = fs::remove_dir_all(&base);
     }

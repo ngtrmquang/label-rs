@@ -6,29 +6,24 @@ use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use egui::{
-    Align, Align2, Color32, ColorImage, Context, CursorIcon, FontId, Id, Key, Layout, Margin,
-    Painter, PointerButton, Pos2, Rect, RichText, Rounding, ScrollArea, Sense, Stroke,
+    Align, Align2, Color32, ColorImage, Context, CursorIcon, Event, FontId, Id, Key, Layout,
+    Margin, Painter, PointerButton, Pos2, Rect, RichText, Rounding, ScrollArea, Sense, Stroke,
     TextureFilter, TextureHandle, TextureOptions, TextureWrapMode, Ui, Vec2,
 };
 
+use crate::config::AppConfig;
 use crate::io::export::{export_for_roboflow, ExportOptions, ExportSummary};
-use crate::io::yolo::{load_and_verify_data_yaml, parse_yolo_label_file};
+use crate::io::yolo::load_classes_from_data_yaml;
 use crate::io::{load_dataset_from_paths, save_workspace_progress, WORKSPACE_SAVE_FILENAME};
 use crate::model::{
-    AnnotationTab, BBox, DataYamlVerification, DataYamlVerificationKind, ExportFilter, FutsalClass,
-    ImageEntry, ResizeHandle, ReviewStatus, SidebarFilter,
+    change_or_swap_class_id, compact_class_ids_sequential, AnnotationTab, BBox, BoxClipboard,
+    ClassDef, ClassPreset, ExportFilter, ImageEntry, ResizeHandle, ReviewStatus, SidebarFilter,
 };
+use crate::presets::{builtin_presets, futsal_preset, palette_color};
 
-/// Maximum GPU/RAM budget for decoded 1080p/4K frame textures (~512 MB).
 const TEXTURE_CACHE_MAX_BYTES: usize = 512 * 1024 * 1024;
-
-/// Screen-space radius (in logical pixels) for grabbing resize handles regardless of zoom level.
 const HANDLE_HIT_RADIUS: f32 = 8.0;
-
-/// Minimum drawn rectangle size in logical screen pixels to prevent accidental single-click specks.
 const MIN_DRAW_SCREEN_PX: f32 = 4.0;
-
-/// Thickness of horizontal & vertical canvas scrollbars when zoomed in.
 const SCROLLBAR_THICKNESS: f32 = 14.0;
 
 // ----------------------------------------------------------------------------
@@ -122,17 +117,10 @@ impl ThemePalette {
     }
 }
 
-// ----------------------------------------------------------------------------
-// Active Canvas Tool
-// ----------------------------------------------------------------------------
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveTool {
-    /// Select / Move / Resize boxes (and draw on empty space).
     Select,
-    /// Draw a new box anywhere (even inside an existing larger box).
     Draw,
-    /// 1-finger touchpad / mouse drag pans the zoomed canvas.
     Pan,
 }
 
@@ -170,7 +158,7 @@ impl AsyncImageLoader {
             let ctx_clone = egui_ctx.clone();
 
             let _ = thread::Builder::new()
-                .name(format!("futsal-decoder-{worker_id}"))
+                .name(format!("label-rs-decoder-{worker_id}"))
                 .spawn(move || Self::worker_loop(shared_clone, tx_clone, ctx_clone));
         }
 
@@ -383,14 +371,12 @@ enum CanvasInteraction {
     Resizing {
         box_idx: usize,
         handle: ResizeHandle,
-        orig_class: FutsalClass,
+        orig_class_id: u32,
         orig_corners: (f32, f32, f32, f32),
         pre_drag_snapshot: Vec<BBox>,
         resized: bool,
     },
-    /// Dragging the horizontal scrollbar thumb (`grab_offset_px` from thumb left).
     ScrollingH { grab_offset_px: f32 },
-    /// Dragging the vertical scrollbar thumb (`grab_offset_px` from thumb top).
     ScrollingV { grab_offset_px: f32 },
 }
 
@@ -408,48 +394,56 @@ struct StatusBanner {
 }
 
 // ----------------------------------------------------------------------------
-// Main Application State
+// Main `label-rs` Studio Application
 // ----------------------------------------------------------------------------
 
-pub struct FutsalAnnotatorApp {
+pub struct LabelRsApp {
+    // OS-level persistent configuration (`dark_mode`, `touchpad_pan`, `recent_projects`, `custom_presets`)
+    config: AppConfig,
+    applied_dark_mode: Option<bool>,
+
+    // Active dataset & dynamic class schema
     dataset_root: Option<PathBuf>,
     entries: Vec<ImageEntry>,
     current_idx: Option<usize>,
-
-    // Theme & input mode preferences
-    dark_mode: bool,
-    applied_dark_mode: Option<bool>,
-    /// When `true` (default for laptop touchpads), 2-finger touchpad swipe pans X/Y while pinch / Ctrl+wheel zooms.
-    touchpad_pan: bool,
+    classes: Vec<ClassDef>,
 
     // Annotation & editing state
-    active_class: FutsalClass,
+    active_class_id: u32,
     active_tool: ActiveTool,
     selected_box: Option<usize>,
     hovered_box: Option<usize>,
     interaction: CanvasInteraction,
+    clipboard: BoxClipboard,
 
-    // Roboflow canvas visual options
-    show_all_labels: bool,
-    focus_dim: bool,
-    hidden_classes: [bool; 3],
+    // Peek / Hide-all-boxes state (`Hold Tab` OR persistent toggle button)
+    tab_peek_active: bool,
+    hide_all_boxes_toggle: bool,
 
     // Canvas view transform
     zoom: f32,
     pan: Vec2,
     lock_zoom: bool,
 
-    // Left sidebar state
+    // Left sidebar state & quick class search (`>9 classes`)
     annotation_tab: AnnotationTab,
+    class_search_query: String,
+    focus_class_search_next_frame: bool,
     sidebar_filter: SidebarFilter,
-    search_query: String,
+    frame_search_query: String,
     scroll_to_current: bool,
 
-    // Export modal & verification
+    // Dynamic Class Manager modal state
+    show_class_manager: bool,
+    new_class_name: String,
+    new_class_color: [u8; 3],
+    new_preset_name: String,
+    builtin_presets: Vec<ClassPreset>,
+
+    // Export modal
     show_export_modal: bool,
     export_filter: ExportFilter,
     last_export_summary: Option<ExportSummary>,
-    data_yaml_report: Option<DataYamlVerification>,
 
     // Save & status feedback
     auto_save_status: String,
@@ -460,36 +454,47 @@ pub struct FutsalAnnotatorApp {
     textures: TextureCache,
 }
 
-impl FutsalAnnotatorApp {
+impl LabelRsApp {
     pub fn new(cc: &eframe::CreationContext<'_>, initial_paths: Vec<PathBuf>) -> Self {
-        apply_theme_visuals(&cc.egui_ctx, false);
+        let config = AppConfig::load();
+        apply_theme_visuals(&cc.egui_ctx, config.dark_mode);
+
+        let default_classes = futsal_preset().classes;
+        let first_id = default_classes.first().map(|c| c.id).unwrap_or(0);
+        let next_col = palette_color(default_classes.len());
 
         let mut app = Self {
+            applied_dark_mode: Some(config.dark_mode),
+            config,
             dataset_root: None,
             entries: Vec::new(),
             current_idx: None,
-            dark_mode: false,
-            applied_dark_mode: Some(false),
-            touchpad_pan: true,
-            active_class: FutsalClass::Ball,
+            classes: default_classes,
+            active_class_id: first_id,
             active_tool: ActiveTool::Select,
             selected_box: None,
             hovered_box: None,
             interaction: CanvasInteraction::None,
-            show_all_labels: false,
-            focus_dim: true,
-            hidden_classes: [false; 3],
+            clipboard: BoxClipboard::default(),
+            tab_peek_active: false,
+            hide_all_boxes_toggle: false,
             zoom: 1.0,
             pan: Vec2::ZERO,
             lock_zoom: false,
             annotation_tab: AnnotationTab::Classes,
+            class_search_query: String::new(),
+            focus_class_search_next_frame: false,
             sidebar_filter: SidebarFilter::All,
-            search_query: String::new(),
+            frame_search_query: String::new(),
             scroll_to_current: false,
+            show_class_manager: false,
+            new_class_name: String::new(),
+            new_class_color: next_col,
+            new_preset_name: String::new(),
+            builtin_presets: builtin_presets(),
             show_export_modal: false,
             export_filter: ExportFilter::AllImages,
             last_export_summary: None,
-            data_yaml_report: None,
             auto_save_status: "Ready".to_string(),
             banner: None,
             loader: AsyncImageLoader::new(cc.egui_ctx.clone()),
@@ -505,11 +510,169 @@ impl FutsalAnnotatorApp {
 
     #[inline]
     fn theme(&self) -> ThemePalette {
-        ThemePalette::get(self.dark_mode)
+        ThemePalette::get(self.config.dark_mode)
+    }
+
+    #[inline]
+    fn any_modal_open(&self) -> bool {
+        self.show_export_modal || self.show_class_manager
+    }
+
+    #[inline]
+    fn boxes_temporarily_hidden(&self) -> bool {
+        self.tab_peek_active || self.hide_all_boxes_toggle
+    }
+
+    fn class_by_id(&self, id: u32) -> Option<&ClassDef> {
+        self.classes.iter().find(|c| c.id == id)
+    }
+
+    fn class_color(&self, id: u32) -> Color32 {
+        self.class_by_id(id)
+            .map(ClassDef::color32)
+            .unwrap_or_else(|| {
+                let c = palette_color(id as usize);
+                Color32::from_rgb(c[0], c[1], c[2])
+            })
+    }
+
+    fn class_name(&self, id: u32) -> String {
+        self.class_by_id(id)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| format!("class_{id}"))
+    }
+
+    fn class_pill_text_color(&self, id: u32) -> Color32 {
+        self.class_by_id(id)
+            .map(ClassDef::pill_text_color)
+            .unwrap_or(Color32::WHITE)
+    }
+
+    fn class_fill_color(&self, id: u32, selected: bool, hovered: bool) -> Color32 {
+        self.class_by_id(id)
+            .map(|c| c.fill_color(selected, hovered))
+            .unwrap_or_else(|| Color32::from_rgba_unmultiplied(147, 51, 234, 24))
+    }
+
+    fn is_class_visible(&self, id: u32) -> bool {
+        self.class_by_id(id).map(|c| c.visible).unwrap_or(true)
+    }
+
+    fn ensure_valid_active_class(&mut self) {
+        if !self.classes.iter().any(|c| c.id == self.active_class_id) {
+            if let Some(first) = self.classes.first() {
+                self.active_class_id = first.id;
+            } else {
+                self.classes
+                    .push(ClassDef::new(0, "object", palette_color(0)));
+                self.active_class_id = 0;
+            }
+        }
     }
 
     // ------------------------------------------------------------------------
-    // Dataset Import, `data.yaml` Verification & Crash-Safe Dual Save
+    // Preset & Dynamic Class Operations
+    // ------------------------------------------------------------------------
+
+    fn apply_preset(&mut self, preset: &ClassPreset) {
+        self.classes = preset.classes.clone();
+        self.classes.sort_by_key(|c| c.id);
+        self.ensure_valid_active_class();
+        self.new_class_color = palette_color(self.classes.len());
+        self.trigger_auto_save();
+        self.set_banner(
+            StatusBannerKind::Success,
+            format!(
+                "Loaded preset '{}' ({} classes).",
+                preset.name,
+                self.classes.len()
+            ),
+        );
+    }
+
+    fn add_new_class(&mut self) {
+        let trimmed = self.new_class_name.trim().to_string();
+        let name = if trimmed.is_empty() {
+            format!("class_{}", self.classes.len())
+        } else {
+            trimmed
+        };
+        let next_id = self
+            .classes
+            .iter()
+            .map(|c| c.id)
+            .max()
+            .map(|m| m + 1)
+            .unwrap_or(0);
+
+        self.classes
+            .push(ClassDef::new(next_id, name.clone(), self.new_class_color));
+        self.classes.sort_by_key(|c| c.id);
+        self.active_class_id = next_id;
+        self.new_class_name.clear();
+        self.new_class_color = palette_color(self.classes.len());
+        self.trigger_auto_save();
+    }
+
+    fn delete_class_by_id(&mut self, target_id: u32) {
+        if self.classes.len() <= 1 {
+            self.set_banner(
+                StatusBannerKind::Warning,
+                "Keep at least 1 class in the project (you can rename it instead).",
+            );
+            return;
+        }
+        let deleted_name = self.class_name(target_id);
+        self.classes.retain(|c| c.id != target_id);
+
+        let mut removed_boxes = 0usize;
+        for entry in &mut self.entries {
+            if entry.boxes.iter().any(|b| b.class_id == target_id) {
+                entry.push_undo_snapshot();
+                let before = entry.boxes.len();
+                entry.boxes.retain(|b| b.class_id != target_id);
+                removed_boxes += before.saturating_sub(entry.boxes.len());
+            }
+        }
+        self.selected_box = None;
+        self.ensure_valid_active_class();
+        self.trigger_auto_save();
+        self.set_banner(
+            StatusBannerKind::Success,
+            format!("Deleted class '{deleted_name}' (removed {removed_boxes} boxes)."),
+        );
+    }
+
+    fn save_current_classes_as_custom_preset(&mut self) {
+        let name = self.new_preset_name.trim().to_string();
+        if name.is_empty() {
+            self.set_banner(
+                StatusBannerKind::Warning,
+                "Enter a preset name before saving.",
+            );
+            return;
+        }
+        self.config
+            .custom_presets
+            .retain(|p| !p.name.eq_ignore_ascii_case(&name));
+        self.config.custom_presets.push(ClassPreset {
+            name: name.clone(),
+            builtin: false,
+            classes: self.classes.clone(),
+        });
+        let _ = self.config.save();
+        self.new_preset_name.clear();
+        self.set_banner(
+            StatusBannerKind::Success,
+            format!(
+                "Saved preset '{name}' ({} classes) to OS config.",
+                self.classes.len()
+            ),
+        );
+    }
+
+    // ------------------------------------------------------------------------
+    // Dataset Import & Crash-Safe Dual Persistence
     // ------------------------------------------------------------------------
 
     fn dataset_group_name(&self) -> String {
@@ -517,12 +680,12 @@ impl FutsalAnnotatorApp {
             .as_deref()
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "futsal-detection".to_string())
+            .unwrap_or_else(|| "no-project".to_string())
     }
 
     fn open_folder_dialog(&mut self) {
         if let Some(folder) = rfd::FileDialog::new()
-            .set_title("Select Futsal Images / Dataset Folder")
+            .set_title("Select Dataset Folder (Images & YOLO .txt / data.yaml)")
             .pick_folder()
         {
             self.import_paths(&[folder]);
@@ -531,7 +694,7 @@ impl FutsalAnnotatorApp {
 
     fn open_images_dialog(&mut self) {
         if let Some(files) = rfd::FileDialog::new()
-            .set_title("Select Futsal Frame Images")
+            .set_title("Select Frame Images")
             .add_filter("Images (.jpg, .jpeg, .png)", &["jpg", "jpeg", "png"])
             .pick_files()
         {
@@ -541,89 +704,28 @@ impl FutsalAnnotatorApp {
         }
     }
 
-    fn open_data_yaml_dialog(&mut self) {
+    fn import_classes_from_yaml_dialog(&mut self) {
         let mut dlg = rfd::FileDialog::new()
-            .set_title("Select existing data.yaml to verify class mapping")
+            .set_title("Import Class List from data.yaml")
             .add_filter("YAML", &["yaml", "yml"]);
         if let Some(root) = &self.dataset_root {
             dlg = dlg.set_directory(root);
         }
         if let Some(path) = dlg.pick_file() {
-            self.verify_explicit_data_yaml(&path);
-        }
-    }
-
-    fn verify_explicit_data_yaml(&mut self, path: &Path) {
-        match load_and_verify_data_yaml(path) {
-            Ok(report) => {
-                let fname = path.file_name().unwrap_or_default().to_string_lossy();
-                let (kind, msg) = match &report.kind {
-                    DataYamlVerificationKind::ExactMatch => (
+            match load_classes_from_data_yaml(&path) {
+                Ok(loaded_classes) => {
+                    let count = loaded_classes.len();
+                    self.classes = loaded_classes;
+                    self.ensure_valid_active_class();
+                    self.trigger_auto_save();
+                    self.set_banner(
                         StatusBannerKind::Success,
-                        format!(
-                            "Verified {fname}: matches ['ball', 'goalkeeper', 'player'] (nc=3)."
-                        ),
-                    ),
-                    DataYamlVerificationKind::Remappable { dropped_names, .. } => {
-                        let drop_note = if dropped_names.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" (will drop {:?})", dropped_names)
-                        };
-                        (
-                            StatusBannerKind::Warning,
-                            format!(
-                                "Loaded {fname}: class order {:?}{drop_note}. Click 'Remap IDs' in the left sidebar.",
-                                report.names
-                            ),
-                        )
-                    }
-                    DataYamlVerificationKind::Mismatch { reason } => (
-                        StatusBannerKind::Warning,
-                        format!("data.yaml mismatch: {reason}"),
-                    ),
-                };
-                self.data_yaml_report = Some(report);
-                self.set_banner(kind, msg);
-            }
-            Err(err) => self.set_banner(StatusBannerKind::Error, err),
-        }
-    }
-
-    fn apply_data_yaml_remap(&mut self, remap_table: &[Option<FutsalClass>]) {
-        let mut remapped_frames = 0usize;
-        let mut remapped_boxes = 0usize;
-
-        for entry in &mut self.entries {
-            entry.push_undo_snapshot();
-            if let Some(lp) = &entry.source_label_path {
-                if let Ok((new_boxes, _)) = parse_yolo_label_file(lp, Some(remap_table)) {
-                    remapped_boxes += new_boxes.len();
-                    entry.boxes = new_boxes;
-                    remapped_frames += 1;
-                    continue;
+                        format!("Imported {count} classes from {}.", path.display()),
+                    );
                 }
+                Err(err) => self.set_banner(StatusBannerKind::Error, err),
             }
-            let mut next_boxes = Vec::with_capacity(entry.boxes.len());
-            for mut b in entry.boxes.drain(..) {
-                if let Some(Some(mapped)) = remap_table.get(b.class.id() as usize) {
-                    b.class = *mapped;
-                    next_boxes.push(b);
-                    remapped_boxes += 1;
-                }
-            }
-            entry.boxes = next_boxes;
-            remapped_frames += 1;
         }
-
-        self.selected_box = None;
-        self.save_now(true, false);
-        self.set_banner(
-            StatusBannerKind::Success,
-            format!(
-                "Remapped {remapped_boxes} boxes across {remapped_frames} images to [0:ball, 1:goalkeeper, 2:player]."
-            ),
-        );
     }
 
     fn import_paths(&mut self, paths: &[PathBuf]) {
@@ -631,9 +733,8 @@ impl FutsalAnnotatorApp {
             let _ = save_workspace_progress(
                 self.dataset_root.as_deref(),
                 &mut self.entries,
+                &self.classes,
                 self.current_idx,
-                self.dark_mode,
-                self.touchpad_pan,
                 true,
             );
         }
@@ -643,16 +744,28 @@ impl FutsalAnnotatorApp {
             && crate::io::is_yaml_file(&paths[0])
             && !self.entries.is_empty()
         {
-            self.verify_explicit_data_yaml(&paths[0]);
+            match load_classes_from_data_yaml(&paths[0]) {
+                Ok(cls) => {
+                    self.classes = cls;
+                    self.ensure_valid_active_class();
+                    self.trigger_auto_save();
+                    self.set_banner(
+                        StatusBannerKind::Success,
+                        format!("Loaded {} classes from data.yaml.", self.classes.len()),
+                    );
+                }
+                Err(e) => self.set_banner(StatusBannerKind::Error, e),
+            }
             return;
         }
 
-        match load_dataset_from_paths(paths) {
+        match load_dataset_from_paths(paths, &self.classes) {
             Ok(loaded) => {
                 self.textures.clear();
                 self.dataset_root = loaded.root_dir;
                 self.entries = loaded.entries;
-                self.data_yaml_report = loaded.data_yaml;
+                self.classes = loaded.classes;
+                self.ensure_valid_active_class();
                 self.last_export_summary = None;
                 self.selected_box = None;
                 self.hovered_box = None;
@@ -660,11 +773,10 @@ impl FutsalAnnotatorApp {
                 self.zoom = 1.0;
                 self.pan = Vec2::ZERO;
 
-                if let Some(dm) = loaded.saved_dark_mode {
-                    self.dark_mode = dm;
-                }
-                if let Some(tp) = loaded.saved_touchpad_pan {
-                    self.touchpad_pan = tp;
+                let ts = current_hms_string();
+                if let Some(root) = &self.dataset_root {
+                    self.config
+                        .record_recent_project(root, self.entries.len(), ts.clone());
                 }
 
                 let start_idx = loaded
@@ -676,32 +788,39 @@ impl FutsalAnnotatorApp {
                 self.select_image_index(start_idx);
 
                 let total = self.entries.len();
-                let mut msg = format!("Loaded {total} images.");
+                let mut msg = format!(
+                    "Loaded {total} images ({} classes from {}).",
+                    self.classes.len(),
+                    loaded.classes_source_note
+                );
                 if loaded.restored_count > 0 {
                     msg.push_str(&format!(
-                        " Restored {} saved frames from {}.",
-                        loaded.restored_count, WORKSPACE_SAVE_FILENAME
+                        " Restored {} saved frames.",
+                        loaded.restored_count
                     ));
                 }
                 if loaded.skipped_label_lines > 0 {
                     msg.push_str(&format!(
-                        " Skipped {} non-futsal/invalid label lines.",
+                        " Skipped {} malformed label lines.",
                         loaded.skipped_label_lines
                     ));
                 }
-                self.auto_save_status = format!("Saved ({})", current_hms_string());
+                self.auto_save_status = format!("Saved {ts}");
                 self.set_banner(StatusBannerKind::Success, msg);
             }
             Err(err) => self.set_banner(StatusBannerKind::Error, err),
         }
     }
 
-    /// Saves workspace JSON + live YOLO `.txt` labels on disk.
-    /// When `explicit_user_save` is true (`Save` button or `Ctrl+S`), syncs ALL `.txt` files and shows a confirmation toast.
     fn save_now(&mut self, sync_all_txt: bool, explicit_user_save: bool) {
+        let _ = self.config.save();
+
         if self.entries.is_empty() {
             if explicit_user_save {
-                self.set_banner(StatusBannerKind::Warning, "No dataset open to save.");
+                self.set_banner(
+                    StatusBannerKind::Success,
+                    "Saved global app preferences to OS config.",
+                );
             }
             return;
         }
@@ -709,9 +828,8 @@ impl FutsalAnnotatorApp {
         match save_workspace_progress(
             self.dataset_root.as_deref(),
             &mut self.entries,
+            &self.classes,
             self.current_idx,
-            self.dark_mode,
-            self.touchpad_pan,
             sync_all_txt,
         ) {
             Ok((ws_path, txt_count)) => {
@@ -742,7 +860,6 @@ impl FutsalAnnotatorApp {
         self.save_now(false, false);
     }
 
-    /// Confirms the currently selected bounding box, saves immediately, and exits selection.
     fn confirm_and_deselect_box(&mut self) {
         if self.selected_box.is_some() {
             self.selected_box = None;
@@ -750,6 +867,198 @@ impl FutsalAnnotatorApp {
             self.interaction = CanvasInteraction::None;
             self.trigger_auto_save();
         }
+    }
+
+    // ------------------------------------------------------------------------
+    // Fast Video Labeling Actions: Undo/Redo, Copy/Paste, Copy Previous Frame
+    // ------------------------------------------------------------------------
+
+    fn undo_current_image(&mut self) {
+        let Some(cur_idx) = self.current_idx else {
+            return;
+        };
+        let mut did_undo = false;
+        let mut new_len = 0usize;
+        if let Some(entry) = self.entries.get_mut(cur_idx) {
+            did_undo = entry.undo();
+            new_len = entry.boxes.len();
+        }
+        if did_undo {
+            if let Some(sel) = self.selected_box {
+                if sel >= new_len {
+                    self.selected_box = None;
+                }
+            }
+            self.trigger_auto_save();
+        }
+    }
+
+    fn redo_current_image(&mut self) {
+        let Some(cur_idx) = self.current_idx else {
+            return;
+        };
+        let mut did_redo = false;
+        let mut new_len = 0usize;
+        if let Some(entry) = self.entries.get_mut(cur_idx) {
+            did_redo = entry.redo();
+            new_len = entry.boxes.len();
+        }
+        if did_redo {
+            if let Some(sel) = self.selected_box {
+                if sel >= new_len {
+                    self.selected_box = None;
+                }
+            }
+            self.trigger_auto_save();
+        }
+    }
+
+    /// `Ctrl+C`: copies selected box if one is selected; otherwise copies ALL boxes of the current frame.
+    fn copy_boxes_to_clipboard(&mut self, force_all: bool) {
+        let Some(cur_idx) = self.current_idx else {
+            return;
+        };
+        let entry = &self.entries[cur_idx];
+        if !force_all {
+            if let Some(sel_idx) = self.selected_box {
+                if let Some(&b) = entry.boxes.get(sel_idx) {
+                    self.clipboard = BoxClipboard {
+                        boxes: vec![b],
+                        source_frame_idx: Some(cur_idx),
+                    };
+                    let cname = self.class_name(b.class_id);
+                    self.set_banner(
+                        StatusBannerKind::Success,
+                        format!("Copied 1 box ({cname}) to clipboard [Ctrl+V to paste]."),
+                    );
+                    return;
+                }
+            }
+        }
+
+        if entry.boxes.is_empty() {
+            self.set_banner(StatusBannerKind::Warning, "Current frame has 0 boxes to copy.");
+            return;
+        }
+        self.clipboard = BoxClipboard {
+            boxes: entry.boxes.clone(),
+            source_frame_idx: Some(cur_idx),
+        };
+        self.set_banner(
+            StatusBannerKind::Success,
+            format!(
+                "Copied all {} boxes from frame #{} [Ctrl+V to paste].",
+                self.clipboard.boxes.len(),
+                cur_idx + 1
+            ),
+        );
+    }
+
+    /// `Ctrl+V`: pastes clipboard box(es) into the active frame (exact coords on different frame; slight nudge on same frame).
+    fn paste_boxes_from_clipboard(&mut self) {
+        let Some(cur_idx) = self.current_idx else {
+            return;
+        };
+        if self.clipboard.boxes.is_empty() {
+            self.set_banner(
+                StatusBannerKind::Warning,
+                "Clipboard is empty. Select a box (or frame) and press Ctrl+C first.",
+            );
+            return;
+        }
+
+        let same_frame = self.clipboard.source_frame_idx == Some(cur_idx);
+        let to_paste: Vec<BBox> = self
+            .clipboard
+            .boxes
+            .iter()
+            .map(|b| {
+                if same_frame {
+                    b.translated_clamped(0.018, 0.018)
+                } else {
+                    *b
+                }
+            })
+            .collect();
+
+        let count = to_paste.len();
+        let entry = &mut self.entries[cur_idx];
+        entry.push_undo_snapshot();
+        let first_new_idx = entry.boxes.len();
+        entry.boxes.extend(to_paste);
+
+        if count == 1 {
+            self.selected_box = Some(first_new_idx);
+        } else {
+            self.selected_box = None;
+        }
+        // Update source_frame_idx so pressing Ctrl+V again on the same frame nudges step-by-step
+        self.clipboard.source_frame_idx = Some(cur_idx);
+        self.trigger_auto_save();
+        self.set_banner(
+            StatusBannerKind::Success,
+            format!("Pasted {count} box(es) [Ctrl+Z to undo]."),
+        );
+    }
+
+    /// Copies all bounding boxes from the previous frame (`cur_idx - 1`) into `cur_idx`.
+    fn copy_boxes_from_previous_frame(&mut self) {
+        let Some(cur_idx) = self.current_idx else {
+            return;
+        };
+        if cur_idx == 0 {
+            self.set_banner(
+                StatusBannerKind::Warning,
+                "Already at the first frame (#1) — no previous frame to copy from.",
+            );
+            return;
+        }
+
+        let prev_boxes = self.entries[cur_idx - 1].boxes.clone();
+        if prev_boxes.is_empty() {
+            self.set_banner(
+                StatusBannerKind::Warning,
+                format!("Previous frame (#{}) has 0 boxes.", cur_idx),
+            );
+            return;
+        }
+
+        let entry = &mut self.entries[cur_idx];
+        let mut newly_added = 0usize;
+        let mut candidate_additions = Vec::new();
+        for pb in prev_boxes {
+            let duplicate = entry.boxes.iter().any(|eb| {
+                eb.class_id == pb.class_id
+                    && (eb.x_center - pb.x_center).abs() < 1e-4
+                    && (eb.y_center - pb.y_center).abs() < 1e-4
+                    && (eb.width - pb.width).abs() < 1e-4
+                    && (eb.height - pb.height).abs() < 1e-4
+            });
+            if !duplicate {
+                candidate_additions.push(pb);
+                newly_added += 1;
+            }
+        }
+
+        if newly_added == 0 {
+            self.set_banner(
+                StatusBannerKind::Warning,
+                "All boxes from previous frame are already present in this frame.",
+            );
+            return;
+        }
+
+        entry.push_undo_snapshot();
+        entry.boxes.extend(candidate_additions);
+        self.selected_box = None;
+        self.trigger_auto_save();
+        self.set_banner(
+            StatusBannerKind::Success,
+            format!(
+                "Copied {newly_added} box(es) from previous frame #{} [Ctrl+Z to undo].",
+                cur_idx
+            ),
+        );
     }
 
     fn run_roboflow_export(&mut self) {
@@ -785,18 +1094,19 @@ impl FutsalAnnotatorApp {
             filter: self.export_filter,
         };
 
-        match export_for_roboflow(&self.entries, &opts) {
+        match export_for_roboflow(&self.entries, &self.classes, &opts) {
             Ok(summary) => {
                 let mut msg = format!(
-                    "Exported {} images & {} boxes ({} background .txt) to {}",
+                    "Exported {} images & {} boxes ({} background .txt, {} classes) to {}",
                     summary.exported_images,
                     summary.exported_boxes,
                     summary.empty_background_images,
+                    self.classes.len(),
                     summary.output_dir.display()
                 );
                 if summary.skipped_corrupt_boxes > 0 {
                     msg.push_str(&format!(
-                        " (filtered {} degenerate boxes)",
+                        " (filtered {} invalid boxes)",
                         summary.skipped_corrupt_boxes
                     ));
                 }
@@ -816,7 +1126,7 @@ impl FutsalAnnotatorApp {
     }
 
     // ------------------------------------------------------------------------
-    // Frame Navigation & Background Prefetch Scheduling
+    // Frame Navigation & Background Prefetch
     // ------------------------------------------------------------------------
 
     fn select_image_index(&mut self, idx: usize) {
@@ -843,7 +1153,6 @@ impl FutsalAnnotatorApp {
         if self.entries.is_empty() {
             return;
         }
-
         let mut targets = Vec::with_capacity(6);
         if let Some(cur) = self.entries.get(active_idx) {
             targets.push(cur.image_path.clone());
@@ -857,7 +1166,6 @@ impl FutsalAnnotatorApp {
                 targets.push(self.entries[candidate as usize].image_path.clone());
             }
         }
-
         self.loader.request_prioritized(targets, &self.textures);
     }
 
@@ -875,8 +1183,8 @@ impl FutsalAnnotatorApp {
         None
     }
 
-    fn filtered_indices(&self) -> Vec<usize> {
-        let q = self.search_query.trim().to_ascii_lowercase();
+    fn filtered_frame_indices(&self) -> Vec<usize> {
+        let q = self.frame_search_query.trim().to_ascii_lowercase();
         self.entries
             .iter()
             .enumerate()
@@ -889,11 +1197,7 @@ impl FutsalAnnotatorApp {
                 if !status_ok {
                     return false;
                 }
-                if q.is_empty() {
-                    true
-                } else {
-                    entry.file_name.to_ascii_lowercase().contains(&q)
-                }
+                q.is_empty() || entry.file_name.to_ascii_lowercase().contains(&q)
             })
             .map(|(i, _)| i)
             .collect()
@@ -903,7 +1207,7 @@ impl FutsalAnnotatorApp {
         if self.entries.is_empty() {
             return;
         }
-        let visible = self.filtered_indices();
+        let visible = self.filtered_frame_indices();
         if visible.is_empty() {
             if let Some(cur) = self.current_idx {
                 let next = (cur as isize + delta).clamp(0, self.entries.len() as isize - 1) as usize;
@@ -911,12 +1215,10 @@ impl FutsalAnnotatorApp {
             }
             return;
         }
-
         let Some(cur) = self.current_idx else {
             self.select_image_index(visible[0]);
             return;
         };
-
         if let Some(pos) = visible.iter().position(|&idx| idx == cur) {
             let next_pos = (pos as isize + delta).clamp(0, visible.len() as isize - 1) as usize;
             self.select_image_index(visible[next_pos]);
@@ -962,15 +1264,17 @@ impl FutsalAnnotatorApp {
     // Box Actions & Keyboard Shortcuts
     // ------------------------------------------------------------------------
 
-    fn assign_or_select_class(&mut self, class: FutsalClass) {
-        self.hidden_classes[class.id() as usize] = false;
+    fn assign_or_select_class(&mut self, class_id: u32) {
+        if let Some(cls) = self.classes.iter_mut().find(|c| c.id == class_id) {
+            cls.visible = true;
+        }
         if let (Some(cur_idx), Some(box_idx)) = (self.current_idx, self.selected_box) {
             let mut changed = false;
             if let Some(entry) = self.entries.get_mut(cur_idx) {
                 if let Some(b) = entry.boxes.get(box_idx) {
-                    if b.class != class {
+                    if b.class_id != class_id {
                         entry.push_undo_snapshot();
-                        entry.boxes[box_idx].class = class;
+                        entry.boxes[box_idx].class_id = class_id;
                         changed = true;
                     }
                 }
@@ -979,7 +1283,7 @@ impl FutsalAnnotatorApp {
                 self.trigger_auto_save();
             }
         } else {
-            self.active_class = class;
+            self.active_class_id = class_id;
         }
     }
 
@@ -1025,42 +1329,37 @@ impl FutsalAnnotatorApp {
         }
     }
 
-    fn undo_current_image(&mut self) {
-        let Some(cur_idx) = self.current_idx else {
-            return;
-        };
-        let mut did_undo = false;
-        let mut new_len = 0usize;
-        if let Some(entry) = self.entries.get_mut(cur_idx) {
-            did_undo = entry.undo();
-            new_len = entry.boxes.len();
-        }
-        if did_undo {
-            if let Some(sel) = self.selected_box {
-                if sel >= new_len {
-                    self.selected_box = None;
-                }
-            }
-            self.trigger_auto_save();
-        }
-    }
-
     fn handle_keyboard_shortcuts(&mut self, ctx: &Context) {
-        if self.show_export_modal {
+        if self.any_modal_open() {
+            self.tab_peek_active = false;
             if ctx.input(|i| i.key_pressed(Key::Escape)) {
                 self.show_export_modal = false;
+                self.show_class_manager = false;
             }
             return;
         }
 
         if ctx.wants_keyboard_input() {
-            if ctx.input(|i| i.key_pressed(Key::Escape) || i.key_pressed(Key::Enter)) {
+            self.tab_peek_active = false;
+            if ctx.input(|i| i.key_pressed(Key::Escape)) {
                 ctx.memory_mut(|m| m.surrender_focus(Id::NULL));
             }
             return;
         }
 
-        let mut class_key: Option<FutsalClass> = None;
+        // Hold `Tab` to temporarily hide ALL boxes & inspect raw image!
+        // Strip Tab events from egui's raw focus cycler while on canvas so holding Tab doesn't jump into search inputs.
+        let tab_down = ctx.input_mut(|i| {
+            let down = i.key_down(Key::Tab);
+            if down {
+                i.events
+                    .retain(|ev| !matches!(ev, Event::Key { key: Key::Tab, .. }));
+            }
+            down
+        });
+        self.tab_peek_active = tab_down;
+
+        let mut shortcut_slot: Option<usize> = None; // 0..9 for keys 1..9
         let mut prev_img = false;
         let mut next_img = false;
         let mut toggle_draw = false;
@@ -1068,18 +1367,33 @@ impl FutsalAnnotatorApp {
         let mut pan_tool = false;
         let mut delete_box = false;
         let mut undo = false;
+        let mut redo = false;
+        let mut copy_cmd = false;
+        let mut copy_all_cmd = false;
+        let mut paste_cmd = false;
+        let mut copy_prev_frame = false;
         let mut save_explicit = false;
         let mut mark_reviewed = false;
         let mut reset_view = false;
         let mut toggle_labels = false;
         let mut toggle_focus = false;
         let mut toggle_theme = false;
+        let mut focus_class_search = false;
         let mut confirm_enter = false;
         let mut escape = false;
 
         ctx.input(|i| {
             let cmd = i.modifiers.command || i.modifiers.ctrl;
+            let shift = i.modifiers.shift;
 
+            if cmd && shift && i.key_pressed(Key::Z) {
+                redo = true;
+                return;
+            }
+            if cmd && i.key_pressed(Key::Y) {
+                redo = true;
+                return;
+            }
             if cmd && i.key_pressed(Key::Z) {
                 undo = true;
                 return;
@@ -1088,14 +1402,53 @@ impl FutsalAnnotatorApp {
                 save_explicit = true;
                 return;
             }
+            if cmd && shift && i.key_pressed(Key::C) {
+                copy_all_cmd = true;
+                return;
+            }
+            if cmd && i.key_pressed(Key::C) {
+                copy_cmd = true;
+                return;
+            }
+            if cmd && i.key_pressed(Key::V) {
+                paste_cmd = true;
+                return;
+            }
+
+            // `egui` also emits Event::Copy / Event::Paste on Windows when pressing Ctrl+C / Ctrl+V!
+            for ev in &i.events {
+                match ev {
+                    Event::Copy => {
+                        if shift {
+                            copy_all_cmd = true;
+                        } else {
+                            copy_cmd = true;
+                        }
+                    }
+                    Event::Paste(_) => {
+                        paste_cmd = true;
+                    }
+                    _ => {}
+                }
+            }
 
             if !cmd && !i.modifiers.alt {
-                if i.key_pressed(Key::Num1) {
-                    class_key = Some(FutsalClass::Ball);
-                } else if i.key_pressed(Key::Num2) {
-                    class_key = Some(FutsalClass::Goalkeeper);
-                } else if i.key_pressed(Key::Num3) {
-                    class_key = Some(FutsalClass::Player);
+                const DIGIT_KEYS: [Key; 9] = [
+                    Key::Num1,
+                    Key::Num2,
+                    Key::Num3,
+                    Key::Num4,
+                    Key::Num5,
+                    Key::Num6,
+                    Key::Num7,
+                    Key::Num8,
+                    Key::Num9,
+                ];
+                for (slot, &k) in DIGIT_KEYS.iter().enumerate() {
+                    if i.key_pressed(k) {
+                        shortcut_slot = Some(slot);
+                        break;
+                    }
                 }
 
                 if i.key_pressed(Key::A) || i.key_pressed(Key::ArrowLeft) {
@@ -1112,6 +1465,9 @@ impl FutsalAnnotatorApp {
                 }
                 if i.key_pressed(Key::P) {
                     pan_tool = true;
+                }
+                if i.key_pressed(Key::B) {
+                    copy_prev_frame = true;
                 }
                 if i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace) {
                     delete_box = true;
@@ -1131,6 +1487,9 @@ impl FutsalAnnotatorApp {
                 if i.key_pressed(Key::T) {
                     toggle_theme = true;
                 }
+                if i.key_pressed(Key::Slash) {
+                    focus_class_search = true;
+                }
                 if i.key_pressed(Key::Enter) {
                     confirm_enter = true;
                 }
@@ -1146,8 +1505,29 @@ impl FutsalAnnotatorApp {
         if undo {
             self.undo_current_image();
         }
-        if let Some(c) = class_key {
-            self.assign_or_select_class(c);
+        if redo {
+            self.redo_current_image();
+        }
+        if copy_all_cmd {
+            self.copy_boxes_to_clipboard(true);
+        } else if copy_cmd {
+            self.copy_boxes_to_clipboard(false);
+        }
+        if paste_cmd {
+            self.paste_boxes_from_clipboard();
+        }
+        if copy_prev_frame {
+            self.copy_boxes_from_previous_frame();
+        }
+        if let Some(slot) = shortcut_slot {
+            if let Some(cls) = self.classes.get(slot) {
+                let cid = cls.id;
+                self.assign_or_select_class(cid);
+            }
+        }
+        if focus_class_search {
+            self.annotation_tab = AnnotationTab::Classes;
+            self.focus_class_search_next_frame = true;
         }
         if select_tool {
             self.active_tool = ActiveTool::Select;
@@ -1169,7 +1549,6 @@ impl FutsalAnnotatorApp {
         }
         if confirm_enter {
             self.confirm_and_deselect_box();
-            // If user was in temporary Draw Mode and wants Enter to confirm & inspect cleanly:
         }
         if delete_box {
             self.delete_selected_box();
@@ -1187,14 +1566,16 @@ impl FutsalAnnotatorApp {
             self.pan = Vec2::ZERO;
         }
         if toggle_labels {
-            self.show_all_labels = !self.show_all_labels;
+            self.config.show_all_labels = !self.config.show_all_labels;
+            let _ = self.config.save();
         }
         if toggle_focus {
-            self.focus_dim = !self.focus_dim;
+            self.config.focus_dim = !self.config.focus_dim;
+            let _ = self.config.save();
         }
         if toggle_theme {
-            self.dark_mode = !self.dark_mode;
-            self.trigger_auto_save();
+            self.config.dark_mode = !self.config.dark_mode;
+            let _ = self.config.save();
         }
         if escape {
             if !matches!(self.interaction, CanvasInteraction::None) {
@@ -1251,81 +1632,112 @@ impl FutsalAnnotatorApp {
     }
 
     // ------------------------------------------------------------------------
-    // 1. Top Header Bar (with Save [Ctrl+S] & Dark Mode Toggle)
+    // 1. Top Header Bar
     // ------------------------------------------------------------------------
 
     fn render_top_header(&mut self, ctx: &Context) {
         let t = self.theme();
 
-        egui::TopBottomPanel::top("rf_top_header")
+        egui::TopBottomPanel::top("lrs_top_header")
             .exact_height(48.0)
             .frame(
                 egui::Frame::none()
                     .fill(t.bg_panel)
-                    .inner_margin(Margin::symmetric(14.0, 6.0))
+                    .inner_margin(Margin::symmetric(12.0, 6.0))
                     .stroke(Stroke::new(1.0_f32, t.border)),
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
-                    // Brand pill
                     egui::Frame::none()
                         .fill(t.purple_soft)
                         .rounding(Rounding::same(6.0))
                         .inner_margin(Margin::symmetric(8.0, 4.0))
                         .show(ui, |ui| {
-                            ui.label(RichText::new("FUTSAL").strong().size(12.5).color(t.purple));
+                            ui.label(
+                                RichText::new("label-rs")
+                                    .strong()
+                                    .size(13.0)
+                                    .color(t.purple),
+                            );
                         });
 
-                    ui.add_space(4.0);
+                    ui.add_space(3.0);
                     if ui
                         .add(
                             egui::Button::new(
-                                RichText::new("Open Folder").size(12.5).color(t.text_primary),
+                                RichText::new("Open Folder").size(12.0).color(t.text_primary),
                             )
                             .fill(t.bg_pill)
                             .stroke(Stroke::new(1.0_f32, t.border))
                             .rounding(Rounding::same(6.0)),
                         )
-                        .on_hover_text("Load folder with .jpg/.jpeg/.png frames & YOLO .txt labels")
                         .clicked()
                     {
                         self.open_folder_dialog();
                     }
 
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("Images").size(12.5).color(t.text_primary),
-                            )
-                            .fill(t.bg_panel)
-                            .stroke(Stroke::new(1.0_f32, t.border))
-                            .rounding(Rounding::same(6.0)),
-                        )
-                        .clicked()
-                    {
+                    // Recent Projects & Open Images dropdown menu (from OS AppConfig!)
+                    let mut open_recent_path: Option<PathBuf> = None;
+                    let mut open_images_clicked = false;
+                    ui.menu_button(
+                        RichText::new("Recent").size(12.0).color(t.text_primary),
+                        |ui| {
+                            ui.set_min_width(250.0);
+                            if ui.button("Open Individual Images...").clicked() {
+                                open_images_clicked = true;
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if self.config.recent_projects.is_empty() {
+                                ui.label(
+                                    RichText::new("No recent projects yet")
+                                        .size(11.5)
+                                        .color(t.text_muted),
+                                );
+                            } else {
+                                for rp in &self.config.recent_projects {
+                                    let label = format!("{}  ({} imgs)", rp.name, rp.frame_count);
+                                    if ui
+                                        .button(RichText::new(label).size(12.0))
+                                        .on_hover_text(rp.path.display().to_string())
+                                        .clicked()
+                                    {
+                                        open_recent_path = Some(rp.path.clone());
+                                        ui.close_menu();
+                                    }
+                                }
+                            }
+                        },
+                    );
+                    if open_images_clicked {
                         self.open_images_dialog();
                     }
+                    if let Some(p) = open_recent_path {
+                        self.import_paths(&[p]);
+                    }
 
                     if ui
                         .add(
                             egui::Button::new(
-                                RichText::new("data.yaml").size(12.5).color(t.text_muted),
+                                RichText::new(format!("Classes ({})", self.classes.len()))
+                                    .size(12.0)
+                                    .color(t.purple),
                             )
-                            .fill(t.bg_panel)
-                            .stroke(Stroke::new(1.0_f32, t.border))
+                            .fill(t.purple_soft)
+                            .stroke(Stroke::new(1.0_f32, t.purple_border))
                             .rounding(Rounding::same(6.0)),
                         )
-                        .on_hover_text("Load existing data.yaml to verify or remap class IDs")
+                        .on_hover_text("Open Dynamic Class Manager & Presets")
                         .clicked()
                     {
-                        self.open_data_yaml_dialog();
+                        self.show_class_manager = !self.show_class_manager;
                     }
 
-                    ui.add_space(8.0);
+                    ui.add_space(6.0);
                     ui.separator();
-                    ui.add_space(8.0);
+                    ui.add_space(6.0);
 
-                    // Center frame navigator
+                    // Frame stepper + Copy Prev Frame [B] + Review [R]
                     let has_imgs = !self.entries.is_empty();
                     if ui
                         .add_enabled(
@@ -1333,7 +1745,7 @@ impl FutsalAnnotatorApp {
                             egui::Button::new(RichText::new("◀").size(12.0).color(t.text_primary))
                                 .fill(t.bg_pill)
                                 .rounding(Rounding::same(5.0))
-                                .min_size(Vec2::new(28.0, 28.0)),
+                                .min_size(Vec2::new(26.0, 28.0)),
                         )
                         .on_hover_text("Previous frame [A / ←]")
                         .clicked()
@@ -1350,14 +1762,14 @@ impl FutsalAnnotatorApp {
                                 .color(t.text_primary),
                         );
                         ui.label(
-                            RichText::new(truncate_filename(&entry.file_name, 26))
-                                .size(12.5)
+                            RichText::new(truncate_filename(&entry.file_name, 22))
+                                .size(12.0)
                                 .color(t.text_muted),
                         );
                     } else {
                         ui.label(
-                            RichText::new("No dataset loaded")
-                                .size(12.5)
+                            RichText::new("No dataset open")
+                                .size(12.0)
                                 .color(t.text_muted),
                         );
                     }
@@ -1368,7 +1780,7 @@ impl FutsalAnnotatorApp {
                             egui::Button::new(RichText::new("▶").size(12.0).color(t.text_primary))
                                 .fill(t.bg_pill)
                                 .rounding(Rounding::same(5.0))
-                                .min_size(Vec2::new(28.0, 28.0)),
+                                .min_size(Vec2::new(26.0, 28.0)),
                         )
                         .on_hover_text("Next frame [D / →]")
                         .clicked()
@@ -1376,22 +1788,46 @@ impl FutsalAnnotatorApp {
                         self.step_image(1);
                     }
 
+                    // 1-Click "Copy Boxes from Previous Frame" [B]
+                    let can_copy_prev = self
+                        .current_idx
+                        .map(|idx| idx > 0 && !self.entries[idx - 1].boxes.is_empty())
+                        .unwrap_or(false);
+                    if ui
+                        .add_enabled(
+                            can_copy_prev,
+                            egui::Button::new(
+                                RichText::new("Copy Prev [B]")
+                                    .size(11.5)
+                                    .color(t.text_primary),
+                            )
+                            .fill(t.bg_pill)
+                            .stroke(Stroke::new(1.0_f32, t.border))
+                            .rounding(Rounding::same(6.0))
+                            .min_size(Vec2::new(0.0, 28.0)),
+                        )
+                        .on_hover_text(
+                            "Copy all bounding boxes from the previous frame into this frame [B]",
+                        )
+                        .clicked()
+                    {
+                        self.copy_boxes_from_previous_frame();
+                    }
+
                     if let Some(cur_idx) = self.current_idx {
                         let status = self.entries[cur_idx].status;
-                        ui.add_space(4.0);
                         let (pill_txt, pill_bg, pill_fg) = match status {
                             ReviewStatus::Reviewed => ("Reviewed", t.green_bg, t.green_fg),
-                            ReviewStatus::Unreviewed => ("Unreviewed", t.amber_bg, t.amber_fg),
+                            ReviewStatus::Unreviewed => ("Todo", t.amber_bg, t.amber_fg),
                         };
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new(pill_txt).strong().size(11.5).color(pill_fg),
+                                    RichText::new(pill_txt).strong().size(11.2).color(pill_fg),
                                 )
                                 .fill(pill_bg)
                                 .rounding(Rounding::same(12.0)),
                             )
-                            .on_hover_text("Click to toggle Reviewed / Unreviewed")
                             .clicked()
                         {
                             self.toggle_current_review_status();
@@ -1402,7 +1838,7 @@ impl FutsalAnnotatorApp {
                                 egui::Button::new(
                                     RichText::new("Review & Next [R]")
                                         .strong()
-                                        .size(12.0)
+                                        .size(11.8)
                                         .color(Color32::WHITE),
                                 )
                                 .fill(t.green_solid)
@@ -1415,72 +1851,72 @@ impl FutsalAnnotatorApp {
                         }
                     }
 
-                    // Right side: Export CTA + Save [Ctrl+S] + Dark Mode toggle + Live save timestamp
+                    // Right side: Export + Theme + Save [Ctrl+S]
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let export_btn = egui::Button::new(
-                            RichText::new("Export for Roboflow")
+                            RichText::new("Export YOLO")
                                 .strong()
-                                .size(12.5)
+                                .size(12.0)
                                 .color(Color32::WHITE),
                         )
                         .fill(t.purple)
                         .rounding(Rounding::same(6.0))
-                        .min_size(Vec2::new(142.0, 30.0));
+                        .min_size(Vec2::new(105.0, 30.0));
 
                         if ui
                             .add_enabled(has_imgs, export_btn)
-                            .on_hover_text("Export images/, labels/ (.txt), and data.yaml (nc=3)")
+                            .on_hover_text(
+                                "Export Roboflow-compatible images/, labels/, and data.yaml",
+                            )
                             .clicked()
                         {
                             self.show_export_modal = true;
                         }
 
-                        // Dark / Light Mode toggle button [T]
-                        let theme_label = if self.dark_mode { "Light" } else { "Dark" };
+                        let theme_label = if self.config.dark_mode {
+                            "Light"
+                        } else {
+                            "Dark"
+                        };
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new(theme_label).size(12.0).color(t.text_primary),
+                                    RichText::new(theme_label).size(11.8).color(t.text_primary),
                                 )
                                 .fill(t.bg_pill)
                                 .stroke(Stroke::new(1.0_f32, t.border))
                                 .rounding(Rounding::same(6.0))
-                                .min_size(Vec2::new(50.0, 30.0)),
+                                .min_size(Vec2::new(46.0, 30.0)),
                             )
-                            .on_hover_text("Toggle Dark / Light Mode [T]")
+                            .on_hover_text("Toggle Dark / Light Mode [T] (saved to OS config)")
                             .clicked()
                         {
-                            self.dark_mode = !self.dark_mode;
-                            self.trigger_auto_save();
+                            self.config.dark_mode = !self.config.dark_mode;
+                            let _ = self.config.save();
                         }
 
-                        // Explicit Save Button [Ctrl+S]
                         if ui
                             .add_enabled(
                                 has_imgs,
                                 egui::Button::new(
                                     RichText::new("Save [Ctrl+S]")
                                         .strong()
-                                        .size(12.0)
+                                        .size(11.8)
                                         .color(t.green_fg),
                                 )
                                 .fill(t.green_bg)
                                 .stroke(Stroke::new(1.0_f32, t.green_fg))
                                 .rounding(Rounding::same(6.0))
-                                .min_size(Vec2::new(98.0, 30.0)),
-                            )
-                            .on_hover_text(
-                                "Save all progress immediately (.futsal_workspace.json + YOLO .txt files in labels/)",
+                                .min_size(Vec2::new(92.0, 30.0)),
                             )
                             .clicked()
                         {
                             self.save_now(true, true);
                         }
 
-                        ui.add_space(4.0);
                         ui.label(
                             RichText::new(&self.auto_save_status)
-                                .size(11.0)
+                                .size(10.8)
                                 .color(t.text_muted),
                         );
                     });
@@ -1489,13 +1925,13 @@ impl FutsalAnnotatorApp {
     }
 
     // ------------------------------------------------------------------------
-    // 2. Slim Bottom Status / Shortcut Strip
+    // 2. Bottom Shortcut / Toast Bar
     // ------------------------------------------------------------------------
 
     fn render_bottom_bar(&mut self, ctx: &Context) {
         let t = self.theme();
 
-        egui::TopBottomPanel::bottom("rf_bottom_bar")
+        egui::TopBottomPanel::bottom("lrs_bottom_bar")
             .exact_height(28.0)
             .frame(
                 egui::Frame::none()
@@ -1520,9 +1956,9 @@ impl FutsalAnnotatorApp {
                     } else {
                         ui.label(
                             RichText::new(
-                                "1: ball   2: goalkeeper   3: player   •   Enter: Confirm Box   W: Draw   V: Select   P: Hand/Pan   Ctrl+S: Save   Ctrl+Z: Undo   A/D: Prev/Next   R: Review & Next   T: Dark Mode",
+                                "1-9: Class   /: Search Class   W: Draw   Enter: Confirm   B: Copy Prev Frame   Ctrl+C/V: Copy/Paste   Ctrl+Z/Y: Undo/Redo   Hold Tab: Peek Raw Image   R: Review & Next",
                             )
-                            .size(11.5)
+                            .size(11.2)
                             .color(t.text_muted),
                         );
                     }
@@ -1531,15 +1967,15 @@ impl FutsalAnnotatorApp {
     }
 
     // ------------------------------------------------------------------------
-    // 3. Left Sidebar — `Annotations` (`Classes` | `Layers`) + `Frames`
+    // 3. Left Sidebar — Dynamic `Classes` | `Layers` + `Frames`
     // ------------------------------------------------------------------------
 
     fn render_left_sidebar(&mut self, ctx: &Context) {
         let t = self.theme();
 
-        egui::SidePanel::left("rf_left_sidebar")
-            .default_width(280.0)
-            .width_range(245.0..=380.0)
+        egui::SidePanel::left("lrs_left_sidebar")
+            .default_width(295.0)
+            .width_range(260.0..=400.0)
             .frame(
                 egui::Frame::none()
                     .fill(t.bg_panel)
@@ -1548,14 +1984,14 @@ impl FutsalAnnotatorApp {
             )
             .show(ctx, |ui| {
                 let total_h = ui.available_height();
-                let top_h = (total_h * 0.44).clamp(220.0, 390.0);
+                let top_h = (total_h * 0.48).clamp(245.0, 440.0);
 
                 ui.allocate_ui_with_layout(
                     Vec2::new(ui.available_width(), top_h),
                     Layout::top_down(Align::LEFT),
                     |ui| {
                         egui::Frame::none()
-                            .inner_margin(Margin::symmetric(14.0, 12.0))
+                            .inner_margin(Margin::symmetric(12.0, 10.0))
                             .show(ui, |ui| {
                                 self.render_annotations_section(ui);
                             });
@@ -1570,7 +2006,7 @@ impl FutsalAnnotatorApp {
                 );
 
                 egui::Frame::none()
-                    .inner_margin(Margin::symmetric(14.0, 10.0))
+                    .inner_margin(Margin::symmetric(12.0, 10.0))
                     .show(ui, |ui| {
                         self.render_frames_section(ui);
                     });
@@ -1593,10 +2029,9 @@ impl FutsalAnnotatorApp {
             ui.label(
                 RichText::new("Annotations")
                     .strong()
-                    .size(16.0)
+                    .size(15.5)
                     .color(t.text_primary),
             );
-            ui.add_space(4.0);
             egui::Frame::none()
                 .fill(t.bg_pill)
                 .rounding(Rounding::same(10.0))
@@ -1604,39 +2039,101 @@ impl FutsalAnnotatorApp {
                 .show(ui, |ui| {
                     ui.label(
                         RichText::new(format!("{}", cur_boxes.len()))
-                            .size(11.5)
+                            .size(11.2)
                             .strong()
                             .color(t.text_muted),
                     );
                 });
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("+ Edit Classes")
+                                .size(11.2)
+                                .strong()
+                                .color(t.purple),
+                        )
+                        .fill(t.purple_soft)
+                        .rounding(Rounding::same(5.0)),
+                    )
+                    .clicked()
+                {
+                    self.show_class_manager = true;
+                }
+
+                // 1-Click Preset Menu right in sidebar header!
+                let mut chosen_preset: Option<ClassPreset> = None;
+                ui.menu_button(
+                    RichText::new("Presets").size(11.2).color(t.text_primary),
+                    |ui| {
+                        ui.label(
+                            RichText::new("Built-in Presets")
+                                .strong()
+                                .size(11.0)
+                                .color(t.text_muted),
+                        );
+                        for pre in &self.builtin_presets {
+                            if ui.button(&pre.name).clicked() {
+                                chosen_preset = Some(pre.clone());
+                                ui.close_menu();
+                            }
+                        }
+                        if !self.config.custom_presets.is_empty() {
+                            ui.separator();
+                            ui.label(
+                                RichText::new("Saved Presets")
+                                    .strong()
+                                    .size(11.0)
+                                    .color(t.text_muted),
+                            );
+                            for pre in &self.config.custom_presets {
+                                if ui
+                                    .button(format!("{} ({})", pre.name, pre.classes.len()))
+                                    .clicked()
+                                {
+                                    chosen_preset = Some(pre.clone());
+                                    ui.close_menu();
+                                }
+                            }
+                        }
+                    },
+                );
+                if let Some(pre) = chosen_preset {
+                    self.apply_preset(&pre);
+                }
+            });
         });
 
         ui.add_space(2.0);
         ui.label(
-            RichText::new(format!("Group: {}", self.dataset_group_name()))
-                .size(12.0)
+            RichText::new(format!("Project: {}", self.dataset_group_name()))
+                .size(11.5)
                 .color(t.text_muted),
         );
+        ui.add_space(6.0);
 
-        ui.add_space(10.0);
-
+        // Underline Tabs: `Classes (N)` | `Layers (M)`
         let tab_bar_w = ui.available_width();
         let half_w = tab_bar_w * 0.5;
-        let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(tab_bar_w, 30.0), Sense::hover());
+        let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(tab_bar_w, 28.0), Sense::hover());
 
-        let classes_rect = Rect::from_min_size(bar_rect.min, Vec2::new(half_w, 30.0));
+        let classes_rect = Rect::from_min_size(bar_rect.min, Vec2::new(half_w, 28.0));
         let layers_rect = Rect::from_min_size(
             Pos2::new(bar_rect.min.x + half_w, bar_rect.min.y),
-            Vec2::new(half_w, 30.0),
+            Vec2::new(half_w, 28.0),
         );
 
-        let c_resp = ui.interact(classes_rect, Id::new("rf_tab_classes"), Sense::click());
-        let l_resp = ui.interact(layers_rect, Id::new("rf_tab_layers"), Sense::click());
-
-        if c_resp.clicked() {
+        if ui
+            .interact(classes_rect, Id::new("lrs_tab_classes"), Sense::click())
+            .clicked()
+        {
             self.annotation_tab = AnnotationTab::Classes;
         }
-        if l_resp.clicked() {
+        if ui
+            .interact(layers_rect, Id::new("lrs_tab_layers"), Sense::click())
+            .clicked()
+        {
             self.annotation_tab = AnnotationTab::Layers;
         }
 
@@ -1649,16 +2146,18 @@ impl FutsalAnnotatorApp {
             Stroke::new(1.0_f32, t.border),
         );
 
+        let c_title = format!("Classes ({})", self.classes.len());
+        let l_title = format!("Layers ({})", cur_boxes.len());
         for (tab, rect, label) in [
-            (AnnotationTab::Classes, classes_rect, "Classes"),
-            (AnnotationTab::Layers, layers_rect, "Layers"),
+            (AnnotationTab::Classes, classes_rect, c_title.as_str()),
+            (AnnotationTab::Layers, layers_rect, l_title.as_str()),
         ] {
             let active = self.annotation_tab == tab;
             painter.text(
                 rect.center(),
                 Align2::CENTER_CENTER,
                 label,
-                FontId::proportional(13.0),
+                FontId::proportional(12.5),
                 if active { t.purple } else { t.text_muted },
             );
             if active {
@@ -1667,12 +2166,12 @@ impl FutsalAnnotatorApp {
                         Pos2::new(rect.left(), rect.bottom()),
                         Pos2::new(rect.right(), rect.bottom()),
                     ],
-                    Stroke::new(2.5_f32, t.purple),
+                    Stroke::new(2.4_f32, t.purple),
                 );
             }
         }
 
-        ui.add_space(8.0);
+        ui.add_space(6.0);
 
         match self.annotation_tab {
             AnnotationTab::Classes => self.render_classes_tab(ui, &cur_boxes),
@@ -1685,126 +2184,209 @@ impl FutsalAnnotatorApp {
         let selected_box_class = self
             .selected_box
             .and_then(|bi| cur_boxes.get(bi))
-            .map(|b| b.class);
+            .map(|b| b.class_id);
 
-        let mut counts = [0usize; 3];
+        let mut counts: HashMap<u32, usize> = HashMap::new();
         for b in cur_boxes {
-            counts[b.class.id() as usize] += 1;
+            *counts.entry(b.class_id).or_insert(0) += 1;
         }
 
-        for cls in FutsalClass::ALL {
-            let id_idx = cls.id() as usize;
-            let is_hidden = self.hidden_classes[id_idx];
-            let is_active = selected_box_class == Some(cls)
-                || (selected_box_class.is_none() && self.active_class == cls);
+        // Quick Search Box (always shown when >9 classes, or when user pressed `/` or typed a query)
+        let show_search = self.classes.len() > 9
+            || !self.class_search_query.is_empty()
+            || self.focus_class_search_next_frame;
 
-            let (row_rect, resp) =
-                ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::click());
-
-            let bg = if is_active {
-                t.purple_soft
-            } else if resp.hovered() {
-                t.bg_hover
-            } else {
-                t.bg_panel
-            };
-            let stroke = if is_active {
-                Stroke::new(1.0_f32, t.purple_border)
-            } else {
-                Stroke::NONE
-            };
-
-            let painter = ui.painter();
-            painter.rect(row_rect, Rounding::same(6.0), bg, stroke);
-
-            let dot_center = Pos2::new(row_rect.left() + 14.0, row_rect.center().y);
-            let dot_color = if is_hidden {
-                t.text_muted
-            } else {
-                cls.color()
-            };
-            painter.circle_filled(dot_center, 5.5, dot_color);
-            painter.circle_stroke(
-                dot_center,
-                5.5,
-                Stroke::new(1.4_f32, Color32::from_rgb(17, 24, 39)),
-            );
-
-            painter.text(
-                Pos2::new(dot_center.x + 14.0, row_rect.center().y),
-                Align2::LEFT_CENTER,
-                cls.name(),
-                FontId::proportional(13.5),
-                if is_hidden {
-                    t.text_muted
-                } else {
-                    t.text_primary
-                },
-            );
-
-            let key_x = row_rect.right() - 62.0;
-            painter.text(
-                Pos2::new(key_x, row_rect.center().y),
-                Align2::CENTER_CENTER,
-                format!("[{}]", cls.shortcut_digit()),
-                FontId::monospace(10.5),
-                t.text_muted,
-            );
-
-            let vis_rect = Rect::from_min_max(
-                Pos2::new(row_rect.right() - 52.0, row_rect.top() + 5.0),
-                Pos2::new(row_rect.right() - 32.0, row_rect.bottom() - 5.0),
-            );
-            let pointer_pos = ui.input(|i| i.pointer.hover_pos());
-            let vis_hovered = pointer_pos.map(|p| vis_rect.contains(p)).unwrap_or(false);
-            if vis_hovered || is_hidden {
-                draw_eye_icon(
-                    painter,
-                    vis_rect.center(),
-                    !is_hidden,
-                    if vis_hovered { t.purple } else { t.text_muted },
+        let mut enter_assign_first_match = false;
+        if show_search {
+            ui.horizontal(|ui| {
+                let has_q = !self.class_search_query.is_empty();
+                let w = ui.available_width() - if has_q { 24.0 } else { 0.0 };
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.class_search_query)
+                        .hint_text("Quick find class [/] (Enter to pick)...")
+                        .desired_width(w),
                 );
-            }
-
-            let count_rect = Rect::from_min_max(
-                Pos2::new(row_rect.right() - 28.0, row_rect.top() + 7.0),
-                Pos2::new(row_rect.right() - 4.0, row_rect.bottom() - 7.0),
-            );
-            painter.rect_filled(count_rect, Rounding::same(9.0), t.bg_pill);
-            painter.text(
-                count_rect.center(),
-                Align2::CENTER_CENTER,
-                format!("{}", counts[id_idx]),
-                FontId::proportional(11.0),
-                t.text_muted,
-            );
-
-            if resp.clicked() {
-                if vis_hovered {
-                    self.hidden_classes[id_idx] = !self.hidden_classes[id_idx];
-                } else {
-                    self.assign_or_select_class(cls);
+                if self.focus_class_search_next_frame {
+                    resp.request_focus();
+                    self.focus_class_search_next_frame = false;
                 }
-            }
-            ui.add_space(2.0);
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    enter_assign_first_match = true;
+                }
+                if has_q && ui.small_button("×").clicked() {
+                    self.class_search_query.clear();
+                }
+            });
+            ui.add_space(4.0);
         }
 
-        if let Some(report) = self.data_yaml_report.clone() {
-            ui.add_space(8.0);
-            self.render_data_yaml_card(ui, &report);
+        let q = self.class_search_query.trim().to_ascii_lowercase();
+        let matching_indices: Vec<usize> = self
+            .classes
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| {
+                q.is_empty()
+                    || c.name.to_ascii_lowercase().contains(&q)
+                    || c.id.to_string() == q
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+
+        if enter_assign_first_match {
+            if let Some(&first_slot) = matching_indices.first() {
+                let cid = self.classes[first_slot].id;
+                self.assign_or_select_class(cid);
+                self.class_search_query.clear();
+            }
+        }
+
+        let mut clicked_assign: Option<u32> = None;
+        let mut clicked_toggle_vis: Option<usize> = None;
+
+        ScrollArea::vertical()
+            .id_salt("lrs_classes_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for &slot_idx in &matching_indices {
+                    let cls = &self.classes[slot_idx];
+                    let cid = cls.id;
+                    let is_active = selected_box_class == Some(cid)
+                        || (selected_box_class.is_none() && self.active_class_id == cid);
+
+                    let (row_rect, resp) = ui
+                        .allocate_exact_size(Vec2::new(ui.available_width(), 31.0), Sense::click());
+
+                    let bg = if is_active {
+                        t.purple_soft
+                    } else if resp.hovered() {
+                        t.bg_hover
+                    } else {
+                        t.bg_panel
+                    };
+                    let stroke = if is_active {
+                        Stroke::new(1.0_f32, t.purple_border)
+                    } else {
+                        Stroke::NONE
+                    };
+
+                    let painter = ui.painter();
+                    painter.rect(row_rect, Rounding::same(6.0), bg, stroke);
+
+                    let dot_center = Pos2::new(row_rect.left() + 13.0, row_rect.center().y);
+                    let dot_color = if cls.visible {
+                        cls.color32()
+                    } else {
+                        t.text_muted
+                    };
+                    painter.circle_filled(dot_center, 5.5, dot_color);
+                    painter.circle_stroke(
+                        dot_center,
+                        5.5,
+                        Stroke::new(1.3_f32, Color32::from_rgb(17, 24, 39)),
+                    );
+
+                    let max_chars = 18;
+                    let disp_name = truncate_filename(&format!("{}: {}", cls.id, cls.name), max_chars);
+                    painter.text(
+                        Pos2::new(dot_center.x + 12.0, row_rect.center().y),
+                        Align2::LEFT_CENTER,
+                        disp_name,
+                        FontId::proportional(12.8),
+                        if cls.visible {
+                            t.text_primary
+                        } else {
+                            t.text_muted
+                        },
+                    );
+
+                    // Auto shortcut 1-9 for the first 9 classes!
+                    if slot_idx < 9 {
+                        painter.text(
+                            Pos2::new(row_rect.right() - 62.0, row_rect.center().y),
+                            Align2::CENTER_CENTER,
+                            format!("[{}]", slot_idx + 1),
+                            FontId::monospace(10.5),
+                            t.text_muted,
+                        );
+                    }
+
+                    let vis_rect = Rect::from_min_max(
+                        Pos2::new(row_rect.right() - 50.0, row_rect.top() + 4.0),
+                        Pos2::new(row_rect.right() - 30.0, row_rect.bottom() - 4.0),
+                    );
+                    let pointer_pos = ui.input(|i| i.pointer.hover_pos());
+                    let vis_hovered = pointer_pos.map(|p| vis_rect.contains(p)).unwrap_or(false);
+                    if vis_hovered || !cls.visible {
+                        draw_eye_icon(
+                            painter,
+                            vis_rect.center(),
+                            cls.visible,
+                            if vis_hovered { t.purple } else { t.text_muted },
+                        );
+                    }
+
+                    let count = counts.get(&cid).copied().unwrap_or(0);
+                    let count_rect = Rect::from_min_max(
+                        Pos2::new(row_rect.right() - 28.0, row_rect.top() + 6.0),
+                        Pos2::new(row_rect.right() - 4.0, row_rect.bottom() - 6.0),
+                    );
+                    painter.rect_filled(count_rect, Rounding::same(8.0), t.bg_pill);
+                    painter.text(
+                        count_rect.center(),
+                        Align2::CENTER_CENTER,
+                        format!("{count}"),
+                        FontId::proportional(10.5),
+                        t.text_muted,
+                    );
+
+                    if resp.clicked() {
+                        if vis_hovered {
+                            clicked_toggle_vis = Some(slot_idx);
+                        } else {
+                            clicked_assign = Some(cid);
+                        }
+                    }
+                    ui.add_space(2.0);
+                }
+            });
+
+        if let Some(slot) = clicked_toggle_vis {
+            self.classes[slot].visible = !self.classes[slot].visible;
+            self.trigger_auto_save();
+        }
+        if let Some(cid) = clicked_assign {
+            self.assign_or_select_class(cid);
         }
     }
 
     fn render_layers_tab(&mut self, ui: &mut Ui, cur_boxes: &[BBox], dims: Option<(u32, u32)>) {
         let t = self.theme();
         if cur_boxes.is_empty() {
-            ui.add_space(12.0);
+            ui.add_space(10.0);
             ui.vertical_centered(|ui| {
                 ui.label(
-                    RichText::new("No annotations in this frame.\nDrag on canvas or press [W] to draw.")
+                    RichText::new("0 boxes in this frame.\nDrag on canvas or press [W] to draw.")
                         .size(12.0)
                         .color(t.text_muted),
                 );
+                let can_copy_prev = self
+                    .current_idx
+                    .map(|idx| idx > 0 && !self.entries[idx - 1].boxes.is_empty())
+                    .unwrap_or(false);
+                if can_copy_prev {
+                    ui.add_space(6.0);
+                    if ui
+                        .button(
+                            RichText::new("Copy Boxes from Previous Frame [B]")
+                                .size(11.5)
+                                .color(t.purple),
+                        )
+                        .clicked()
+                    {
+                        self.copy_boxes_from_previous_frame();
+                    }
+                }
             });
             return;
         }
@@ -1814,7 +2396,7 @@ impl FutsalAnnotatorApp {
         let mut hover_req: Option<usize> = None;
 
         ScrollArea::vertical()
-            .id_salt("rf_layers_scroll")
+            .id_salt("lrs_layers_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for (b_idx, bbox) in cur_boxes.iter().enumerate() {
@@ -1843,7 +2425,7 @@ impl FutsalAnnotatorApp {
                     painter.rect(row_rect, Rounding::same(5.0), bg, stroke);
 
                     let dot_center = Pos2::new(row_rect.left() + 12.0, row_rect.center().y);
-                    painter.circle_filled(dot_center, 4.5, bbox.class.color());
+                    painter.circle_filled(dot_center, 4.5, self.class_color(bbox.class_id));
                     painter.circle_stroke(
                         dot_center,
                         4.5,
@@ -1853,8 +2435,8 @@ impl FutsalAnnotatorApp {
                     painter.text(
                         Pos2::new(dot_center.x + 11.0, row_rect.center().y),
                         Align2::LEFT_CENTER,
-                        format!("#{}  {}", b_idx + 1, bbox.class.name()),
-                        FontId::proportional(12.5),
+                        format!("#{}  {}", b_idx + 1, self.class_name(bbox.class_id)),
+                        FontId::proportional(12.2),
                         t.text_primary,
                     );
 
@@ -1911,85 +2493,6 @@ impl FutsalAnnotatorApp {
         }
     }
 
-    fn render_data_yaml_card(&mut self, ui: &mut Ui, report: &DataYamlVerification) {
-        let t = self.theme();
-        let yaml_name = report
-            .path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "data.yaml".to_string());
-        let nc_text = report
-            .nc
-            .map(|n| format!("nc={n}"))
-            .unwrap_or_else(|| "nc=?".to_string());
-
-        let (bg, border, title_fg, title, detail) = match &report.kind {
-            DataYamlVerificationKind::ExactMatch => (
-                t.green_bg,
-                t.green_fg,
-                t.green_fg,
-                format!("OK: {yaml_name} ({nc_text})"),
-                "Matches ['ball', 'goalkeeper', 'player']".to_string(),
-            ),
-            DataYamlVerificationKind::Remappable { dropped_names, .. } => {
-                let drop_info = if dropped_names.is_empty() {
-                    String::new()
-                } else {
-                    format!(" • drops {:?}", dropped_names)
-                };
-                (
-                    t.amber_bg,
-                    t.amber_fg,
-                    t.amber_fg,
-                    format!("Remap available: {yaml_name} ({nc_text})"),
-                    format!("Found {:?}{drop_info}", report.names),
-                )
-            }
-            DataYamlVerificationKind::Mismatch { reason } => (
-                t.red_hover_bg,
-                t.red_fg,
-                t.red_fg,
-                format!("Mismatch: {yaml_name} ({nc_text})"),
-                reason.clone(),
-            ),
-        };
-
-        egui::Frame::none()
-            .fill(bg)
-            .stroke(Stroke::new(1.0_f32, border))
-            .rounding(Rounding::same(6.0))
-            .inner_margin(Margin::same(8.0))
-            .show(ui, |ui| {
-                ui.label(RichText::new(title).strong().size(11.5).color(title_fg));
-                ui.label(RichText::new(detail).size(10.8).color(t.text_primary));
-                if let DataYamlVerificationKind::Remappable {
-                    remap_table,
-                    dropped_names,
-                } = &report.kind
-                {
-                    ui.add_space(4.0);
-                    let btn_txt = if dropped_names.is_empty() {
-                        "Remap IDs to Futsal [0..2]"
-                    } else {
-                        "Remap IDs & Drop Referee"
-                    };
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new(btn_txt).size(11.0).color(Color32::WHITE),
-                            )
-                            .fill(t.purple)
-                            .rounding(Rounding::same(4.0)),
-                        )
-                        .clicked()
-                    {
-                        let table = remap_table.clone();
-                        self.apply_data_yaml_remap(&table);
-                    }
-                }
-            });
-    }
-
     fn render_frames_section(&mut self, ui: &mut Ui) {
         let t = self.theme();
         let total = self.entries.len();
@@ -2024,7 +2527,7 @@ impl FutsalAnnotatorApp {
                 .desired_height(5.0)
                 .fill(t.green_solid),
         );
-        ui.add_space(7.0);
+        ui.add_space(6.0);
 
         ui.horizontal(|ui| {
             for (mode, label) in [
@@ -2046,28 +2549,28 @@ impl FutsalAnnotatorApp {
             }
         });
 
-        ui.add_space(6.0);
+        ui.add_space(5.0);
         ui.horizontal(|ui| {
-            let has_query = !self.search_query.is_empty();
+            let has_query = !self.frame_search_query.is_empty();
             let text_w = ui.available_width() - if has_query { 24.0 } else { 0.0 };
             ui.add(
-                egui::TextEdit::singleline(&mut self.search_query)
+                egui::TextEdit::singleline(&mut self.frame_search_query)
                     .hint_text("Search frames...")
                     .desired_width(text_w),
             );
             if has_query && ui.small_button("×").clicked() {
-                self.search_query.clear();
+                self.frame_search_query.clear();
             }
         });
 
-        ui.add_space(6.0);
+        ui.add_space(5.0);
 
-        let visible_indices = self.filtered_indices();
+        let visible_indices = self.filtered_frame_indices();
         if visible_indices.is_empty() {
-            ui.add_space(18.0);
+            ui.add_space(16.0);
             ui.vertical_centered(|ui| {
                 let msg = if self.entries.is_empty() {
-                    "No frames loaded yet.\nClick 'Open Folder' or drop images."
+                    "No frames loaded yet."
                 } else {
                     "No frames match filter."
                 };
@@ -2076,9 +2579,9 @@ impl FutsalAnnotatorApp {
             return;
         }
 
-        let row_height = 32.0;
+        let row_height = 31.0;
         let mut scroll_area = ScrollArea::vertical()
-            .id_salt("rf_frames_scroll")
+            .id_salt("lrs_frames_scroll")
             .auto_shrink([false, false]);
         if self.scroll_to_current {
             if let Some(cur) = self.current_idx {
@@ -2124,8 +2627,8 @@ impl FutsalAnnotatorApp {
                     ReviewStatus::Unreviewed => ("Todo", t.amber_bg, t.amber_fg, 38.0),
                 };
                 let badge_rect = Rect::from_min_max(
-                    Pos2::new(row_rect.right() - badge_w - 4.0, row_rect.top() + 6.0),
-                    Pos2::new(row_rect.right() - 4.0, row_rect.bottom() - 6.0),
+                    Pos2::new(row_rect.right() - badge_w - 4.0, row_rect.top() + 5.5),
+                    Pos2::new(row_rect.right() - 4.0, row_rect.bottom() - 5.5),
                 );
                 painter.rect_filled(badge_rect, Rounding::same(8.0), badge_bg);
                 painter.text(
@@ -2137,8 +2640,8 @@ impl FutsalAnnotatorApp {
                 );
 
                 let count_rect = Rect::from_min_max(
-                    Pos2::new(badge_rect.left() - 28.0, row_rect.top() + 6.0),
-                    Pos2::new(badge_rect.left() - 4.0, row_rect.bottom() - 6.0),
+                    Pos2::new(badge_rect.left() - 28.0, row_rect.top() + 5.5),
+                    Pos2::new(badge_rect.left() - 4.0, row_rect.bottom() - 5.5),
                 );
                 painter.rect_filled(count_rect, Rounding::same(8.0), t.bg_pill);
                 painter.text(
@@ -2155,7 +2658,7 @@ impl FutsalAnnotatorApp {
                     Pos2::new(row_rect.left() + 8.0, row_rect.center().y),
                     Align2::LEFT_CENTER,
                     display_name,
-                    FontId::proportional(12.0),
+                    FontId::proportional(11.8),
                     if is_active { t.purple } else { t.text_primary },
                 );
 
@@ -2172,24 +2675,23 @@ impl FutsalAnnotatorApp {
     }
 
     // ------------------------------------------------------------------------
-    // 4. Right Slim Vertical Tool Rail (with Select, Draw, and Laptop Hand/Pan Tool)
+    // 4. Right Slim Vertical Tool Rail (with Undo, Redo, Copy, Paste, Peek)
     // ------------------------------------------------------------------------
 
     fn render_right_tool_rail(&mut self, ctx: &Context) {
         let t = self.theme();
 
-        egui::SidePanel::right("rf_tool_rail")
+        egui::SidePanel::right("lrs_tool_rail")
             .exact_width(54.0)
             .resizable(false)
             .frame(
                 egui::Frame::none()
                     .fill(t.bg_panel)
-                    .inner_margin(Margin::symmetric(7.0, 10.0))
+                    .inner_margin(Margin::symmetric(7.0, 8.0))
                     .stroke(Stroke::new(1.0_f32, t.border)),
             )
             .show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
-                    // Select / Edit tool [V]
                     if tool_rail_button(
                         ui,
                         &t,
@@ -2200,9 +2702,8 @@ impl FutsalAnnotatorApp {
                     ) {
                         self.active_tool = ActiveTool::Select;
                     }
-                    ui.add_space(5.0);
+                    ui.add_space(4.0);
 
-                    // Draw Box tool [W]
                     if tool_rail_button(
                         ui,
                         &t,
@@ -2218,15 +2719,14 @@ impl FutsalAnnotatorApp {
                             ActiveTool::Draw
                         };
                     }
-                    ui.add_space(5.0);
+                    ui.add_space(4.0);
 
-                    // Hand / Pan tool [P] (1-finger touchpad drag pans the canvas!)
                     if tool_rail_button(
                         ui,
                         &t,
                         self.active_tool == ActiveTool::Pan,
                         !self.entries.is_empty(),
-                        "Pan / Move Canvas Tool [P] (drag with 1 finger on touchpad to move around zoomed image)",
+                        "Pan / Hand Tool [P] (1-finger drag on touchpad)",
                         |painter, rect, fg| draw_pan_arrows_icon(painter, rect, fg),
                     ) {
                         self.active_tool = if self.active_tool == ActiveTool::Pan {
@@ -2236,51 +2736,47 @@ impl FutsalAnnotatorApp {
                         };
                     }
 
-                    ui.add_space(7.0);
+                    ui.add_space(6.0);
                     ui.separator();
-                    ui.add_space(7.0);
+                    ui.add_space(6.0);
 
-                    // Zoom In
                     if tool_rail_button(
                         ui,
                         &t,
                         false,
                         !self.entries.is_empty(),
-                        "Zoom In (Pinch Out / Ctrl + Wheel)",
+                        "Zoom In (Pinch Out / Ctrl+Wheel)",
                         |painter, rect, fg| draw_plus_icon(painter, rect, fg),
                     ) {
                         self.zoom = (self.zoom * 1.25).clamp(0.15, 40.0);
                     }
-                    ui.add_space(4.0);
+                    ui.add_space(3.0);
 
-                    // Zoom Out
                     if tool_rail_button(
                         ui,
                         &t,
                         false,
                         !self.entries.is_empty(),
-                        "Zoom Out (Pinch In / Ctrl + Wheel)",
+                        "Zoom Out (Pinch In / Ctrl+Wheel)",
                         |painter, rect, fg| draw_minus_icon(painter, rect, fg),
                     ) {
                         self.zoom = (self.zoom / 1.25).clamp(0.15, 40.0);
                     }
-                    ui.add_space(4.0);
+                    ui.add_space(3.0);
 
-                    // Fit View [F]
                     if tool_rail_button(
                         ui,
                         &t,
                         false,
                         !self.entries.is_empty(),
-                        "Reset Zoom & Pan to Fit [F]",
+                        "Fit Frame [F]",
                         |painter, rect, fg| draw_fit_icon(painter, rect, fg),
                     ) {
                         self.zoom = 1.0;
                         self.pan = Vec2::ZERO;
                     }
-                    ui.add_space(4.0);
+                    ui.add_space(3.0);
 
-                    // Lock Zoom
                     if tool_rail_button(
                         ui,
                         &t,
@@ -2292,58 +2788,90 @@ impl FutsalAnnotatorApp {
                         self.lock_zoom = !self.lock_zoom;
                     }
 
-                    ui.add_space(7.0);
+                    ui.add_space(6.0);
                     ui.separator();
-                    ui.add_space(7.0);
+                    ui.add_space(6.0);
 
-                    // Toggle All Labels [L]
+                    // Peek / Hide All Boxes Toggle (also activated while holding `Tab`!)
                     if tool_rail_button(
                         ui,
                         &t,
-                        self.show_all_labels,
+                        self.boxes_temporarily_hidden(),
+                        !self.entries.is_empty(),
+                        "Hide / Show All Boxes to Inspect Raw Image (or Hold [Tab])",
+                        |painter, rect, fg| {
+                            draw_eye_icon(
+                                painter,
+                                rect.center(),
+                                !self.boxes_temporarily_hidden(),
+                                fg,
+                            )
+                        },
+                    ) {
+                        self.hide_all_boxes_toggle = !self.hide_all_boxes_toggle;
+                    }
+                    ui.add_space(3.0);
+
+                    if tool_rail_button(
+                        ui,
+                        &t,
+                        self.config.show_all_labels,
                         true,
                         "Show Labels on All Boxes [L]",
                         |painter, rect, fg| draw_label_icon(painter, rect, fg),
                     ) {
-                        self.show_all_labels = !self.show_all_labels;
+                        self.config.show_all_labels = !self.config.show_all_labels;
+                        let _ = self.config.save();
                     }
-                    ui.add_space(4.0);
+                    ui.add_space(3.0);
 
-                    // Toggle Spotlight Focus Dim [H]
                     if tool_rail_button(
                         ui,
                         &t,
-                        self.focus_dim,
+                        self.config.focus_dim,
                         true,
                         "Spotlight Focus on Selected Box [H]",
                         |painter, rect, fg| draw_spotlight_icon(painter, rect, fg),
                     ) {
-                        self.focus_dim = !self.focus_dim;
+                        self.config.focus_dim = !self.config.focus_dim;
+                        let _ = self.config.save();
                     }
 
-                    ui.add_space(7.0);
+                    ui.add_space(6.0);
                     ui.separator();
-                    ui.add_space(7.0);
+                    ui.add_space(6.0);
 
-                    // Undo [Ctrl+Z]
-                    let can_undo = self
+                    // Undo [Ctrl+Z] & Redo [Ctrl+Y / Ctrl+Shift+Z]
+                    let (can_undo, can_redo) = self
                         .current_idx
                         .and_then(|i| self.entries.get(i))
-                        .map(|e| !e.undo_stack.is_empty())
-                        .unwrap_or(false);
+                        .map(|e| (!e.undo_stack.is_empty(), !e.redo_stack.is_empty()))
+                        .unwrap_or((false, false));
+
                     if tool_rail_button(
                         ui,
                         &t,
                         false,
                         can_undo,
-                        "Undo Last Action [Ctrl+Z]",
+                        "Undo [Ctrl+Z]",
                         |painter, rect, fg| draw_undo_icon(painter, rect, fg),
                     ) {
                         self.undo_current_image();
                     }
-                    ui.add_space(4.0);
+                    ui.add_space(3.0);
 
-                    // Confirm Selected Box [Enter]
+                    if tool_rail_button(
+                        ui,
+                        &t,
+                        false,
+                        can_redo,
+                        "Redo [Ctrl+Y / Ctrl+Shift+Z]",
+                        |painter, rect, fg| draw_redo_icon(painter, rect, fg),
+                    ) {
+                        self.redo_current_image();
+                    }
+                    ui.add_space(3.0);
+
                     if tool_rail_button(
                         ui,
                         &t,
@@ -2361,9 +2889,8 @@ impl FutsalAnnotatorApp {
                     ) {
                         self.confirm_and_deselect_box();
                     }
-                    ui.add_space(4.0);
+                    ui.add_space(3.0);
 
-                    // Delete Selected Box [Del]
                     if tool_rail_button(
                         ui,
                         &t,
@@ -2386,7 +2913,316 @@ impl FutsalAnnotatorApp {
     }
 
     // ------------------------------------------------------------------------
-    // 5. Center Canvas — Touchpad Pan/Pinch, Scrollbars, Floating Confirm Bar
+    // 5. Dynamic Class Manager Modal (Add / Rename / Delete / Color / ID / Presets)
+    // ------------------------------------------------------------------------
+
+    fn render_class_manager_modal(&mut self, ctx: &Context) {
+        if !self.show_class_manager {
+            return;
+        }
+        let t = self.theme();
+
+        let screen = ctx.screen_rect();
+        egui::Area::new(Id::new("lrs_cls_mgr_backdrop"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .interactable(true)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter()
+                    .rect_filled(rect, Rounding::ZERO, Color32::from_black_alpha(115));
+            });
+
+        let mut open = self.show_class_manager;
+        let mut preset_to_apply: Option<ClassPreset> = None;
+        let mut custom_preset_to_delete: Option<String> = None;
+        let mut save_preset_clicked = false;
+        let mut import_yaml_clicked = false;
+        let mut compact_ids_clicked = false;
+        let mut add_class_clicked = false;
+        let mut swap_id_req: Option<(u32, u32)> = None;
+        let mut delete_id_req: Option<u32> = None;
+        let mut any_inline_modified = false;
+
+        let win_resp = egui::Window::new("Dynamic Class Manager & Presets")
+            .collapsible(false)
+            .resizable(true)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .default_size(Vec2::new(560.0, 520.0))
+            .frame(
+                egui::Frame::window(&ctx.style())
+                    .fill(t.bg_panel)
+                    .rounding(Rounding::same(10.0))
+                    .stroke(Stroke::new(1.0_f32, t.border))
+                    .inner_margin(Margin::same(16.0)),
+            )
+            .open(&mut open)
+            .show(ctx, |ui| {
+                // 1. 1-Click Presets Row
+                ui.label(
+                    RichText::new("1-Click Class Presets")
+                        .strong()
+                        .size(13.0)
+                        .color(t.text_primary),
+                );
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    for pre in &self.builtin_presets {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(&pre.name).size(11.8).color(t.purple),
+                                )
+                                .fill(t.purple_soft)
+                                .stroke(Stroke::new(1.0_f32, t.purple_border))
+                                .rounding(Rounding::same(6.0)),
+                            )
+                            .clicked()
+                        {
+                            preset_to_apply = Some(pre.clone());
+                        }
+                    }
+                    for pre in &self.config.custom_presets {
+                        ui.horizontal(|ui| {
+                            if ui
+                                .button(format!("{} ({})", pre.name, pre.classes.len()))
+                                .clicked()
+                            {
+                                preset_to_apply = Some(pre.clone());
+                            }
+                            if ui
+                                .small_button("×")
+                                .on_hover_text("Delete saved preset")
+                                .clicked()
+                            {
+                                custom_preset_to_delete = Some(pre.name.clone());
+                            }
+                        });
+                    }
+                });
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.new_preset_name)
+                            .hint_text("Save current schema as preset...")
+                            .desired_width(220.0),
+                    );
+                    if ui.button("Save Preset").clicked() {
+                        save_preset_clicked = true;
+                    }
+                    ui.separator();
+                    if ui.button("Import data.yaml...").clicked() {
+                        import_yaml_clicked = true;
+                    }
+                    if ui
+                        .button("Compact IDs (0..N-1)")
+                        .on_hover_text(
+                            "Re-index class IDs sequentially 0, 1, 2... and update all boxes",
+                        )
+                        .clicked()
+                    {
+                        compact_ids_clicked = true;
+                    }
+                });
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(8.0);
+
+                // 2. Add New Class Bar
+                ui.horizontal(|ui| {
+                    ui.color_edit_button_srgb(&mut self.new_class_color);
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.new_class_name)
+                            .hint_text("New class name (e.g. referee, truck, ball)...")
+                            .desired_width(280.0),
+                    );
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                        add_class_clicked = true;
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("+ Add Class")
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(t.purple)
+                            .rounding(Rounding::same(6.0)),
+                        )
+                        .clicked()
+                    {
+                        add_class_clicked = true;
+                    }
+                });
+
+                ui.add_space(8.0);
+
+                // 3. Editable Class List (Color, ID, Move Up/Down, Name, Delete)
+                let len = self.classes.len();
+                let ids_snapshot: Vec<u32> = self.classes.iter().map(|c| c.id).collect();
+
+                ScrollArea::vertical()
+                    .id_salt("lrs_cls_mgr_table")
+                    .max_height(280.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for idx in 0..len {
+                            let cur_id = self.classes[idx].id;
+                            let mut edited_id = cur_id;
+
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .color_edit_button_srgb(&mut self.classes[idx].color)
+                                    .changed()
+                                {
+                                    any_inline_modified = true;
+                                }
+
+                                ui.label(RichText::new("ID:").size(11.5).color(t.text_muted));
+                                let id_resp = ui.add(
+                                    egui::DragValue::new(&mut edited_id)
+                                        .range(0..=999)
+                                        .speed(0.2),
+                                );
+                                if id_resp.changed() && edited_id != cur_id {
+                                    swap_id_req = Some((cur_id, edited_id));
+                                }
+
+                                // Move Up / Down buttons (swap IDs cleanly with neighbor)
+                                if ui
+                                    .add_enabled(idx > 0, egui::Button::new("Up").small())
+                                    .on_hover_text("Swap ID with class above")
+                                    .clicked()
+                                {
+                                    swap_id_req = Some((cur_id, ids_snapshot[idx - 1]));
+                                }
+                                if ui
+                                    .add_enabled(idx + 1 < len, egui::Button::new("Dn").small())
+                                    .on_hover_text("Swap ID with class below")
+                                    .clicked()
+                                {
+                                    swap_id_req = Some((cur_id, ids_snapshot[idx + 1]));
+                                }
+
+                                if ui
+                                    .add(
+                                        egui::TextEdit::singleline(&mut self.classes[idx].name)
+                                            .desired_width(195.0),
+                                    )
+                                    .changed()
+                                {
+                                    any_inline_modified = true;
+                                }
+
+                                if idx < 9 {
+                                    ui.label(
+                                        RichText::new(format!("[{}]", idx + 1))
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(t.text_muted),
+                                    );
+                                } else {
+                                    ui.add_space(22.0);
+                                }
+
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Delete").size(11.0).color(t.red_fg),
+                                        )
+                                        .fill(t.bg_pill),
+                                    )
+                                    .clicked()
+                                {
+                                    delete_id_req = Some(cur_id);
+                                }
+                            });
+                            ui.add_space(2.0);
+                        }
+                    });
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(
+                            "Tip: Changing or swapping class IDs automatically updates all boxes across all frames.",
+                        )
+                        .size(11.0)
+                        .color(t.text_muted),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Done").strong().color(Color32::WHITE),
+                                )
+                                .fill(t.green_solid)
+                                .min_size(Vec2::new(80.0, 30.0)),
+                            )
+                            .clicked()
+                        {
+                            self.show_class_manager = false;
+                        }
+                    });
+                });
+            });
+
+        if let Some(ir) = win_resp {
+            ctx.move_to_top(ir.response.layer_id);
+        }
+
+        if !open {
+            self.show_class_manager = false;
+        }
+
+        if let Some(pre) = preset_to_apply {
+            self.apply_preset(&pre);
+        }
+        if let Some(del_name) = custom_preset_to_delete {
+            self.config
+                .custom_presets
+                .retain(|p| p.name != del_name);
+            let _ = self.config.save();
+        }
+        if save_preset_clicked {
+            self.save_current_classes_as_custom_preset();
+        }
+        if import_yaml_clicked {
+            self.import_classes_from_yaml_dialog();
+        }
+        if compact_ids_clicked {
+            if compact_class_ids_sequential(&mut self.classes, &mut self.entries) {
+                self.ensure_valid_active_class();
+                self.trigger_auto_save();
+                self.set_banner(
+                    StatusBannerKind::Success,
+                    "Compacted class IDs sequentially (0..N-1) and updated all boxes.",
+                );
+            }
+        }
+        if add_class_clicked {
+            self.add_new_class();
+        }
+        if let Some((old_id, new_id)) = swap_id_req {
+            if change_or_swap_class_id(&mut self.classes, &mut self.entries, old_id, new_id) {
+                if self.active_class_id == old_id {
+                    self.active_class_id = new_id;
+                }
+                self.trigger_auto_save();
+            }
+        }
+        if let Some(del_id) = delete_id_req {
+            self.delete_class_by_id(del_id);
+        }
+        if any_inline_modified {
+            self.trigger_auto_save();
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 6. Center Canvas — Touchpad Pan/Pinch, Scrollbars, Hold-Tab Peek, Confirm Bar
     // ------------------------------------------------------------------------
 
     fn render_center_canvas(&mut self, ctx: &Context) {
@@ -2402,7 +3238,7 @@ impl FutsalAnnotatorApp {
                 let full_rect = ui.available_rect_before_wrap();
 
                 if self.entries.is_empty() {
-                    self.render_empty_welcome_state(ui, full_rect);
+                    self.render_welcome_and_recent_projects(ui, full_rect);
                     return;
                 }
 
@@ -2442,7 +3278,6 @@ impl FutsalAnnotatorApp {
                     self.entries[cur_idx].dimensions = Some(dims);
                 }
 
-                // Determine if scrollbars are shown (whenever zoomed past 1.0x or image overflows)
                 let show_scrollbars = self.zoom > 1.01;
                 let canvas_rect = if show_scrollbars {
                     Rect::from_min_max(
@@ -2460,18 +3295,16 @@ impl FutsalAnnotatorApp {
                 let pointer_pos =
                     ctx.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()));
 
-                // Compute fit scale & maximum pan range
                 let avail_w = (canvas_rect.width() - 40.0).max(32.0);
                 let avail_h = (canvas_rect.height() - 40.0).max(32.0);
                 let fit_scale = (avail_w / dims.0 as f32)
                     .min(avail_h / dims.1 as f32)
                     .max(0.005);
 
-                // 1. Handle Laptop Touchpad 2-Finger Pan + Pinch-to-Zoom + Wheel
                 let space_held =
                     !ctx.wants_keyboard_input() && ctx.input(|i| i.key_down(Key::Space));
 
-                if response.hovered() && !self.show_export_modal {
+                if response.hovered() && !self.any_modal_open() {
                     let (scroll_delta, zoom_delta, ctrl_held, shift_held) = ctx.input(|i| {
                         (
                             i.smooth_scroll_delta,
@@ -2481,18 +3314,15 @@ impl FutsalAnnotatorApp {
                         )
                     });
 
-                    // Pinch-to-zoom on touchpad (or Ctrl + Wheel) ALWAYS zooms around cursor!
                     if (zoom_delta - 1.0).abs() > 0.001 {
                         self.apply_cursor_zoom(canvas_rect, pointer_pos, zoom_delta);
                     } else if ctrl_held && scroll_delta.y.abs() > 0.01 {
                         let factor = (scroll_delta.y * 0.0022).exp();
                         self.apply_cursor_zoom(canvas_rect, pointer_pos, factor);
                     } else if scroll_delta.x.abs() > 0.01 || scroll_delta.y.abs() > 0.01 {
-                        if self.touchpad_pan {
-                            // Laptop Touchpad Mode: 2-finger swipe moves smoothly left/right & up/down!
+                        if self.config.touchpad_pan {
                             self.pan += scroll_delta;
                         } else if shift_held || scroll_delta.x.abs() > scroll_delta.y.abs() {
-                            // Mouse Mode: Shift+Wheel or horizontal tilt pans left/right
                             let dx = if scroll_delta.x.abs() > 0.01 {
                                 scroll_delta.x
                             } else {
@@ -2500,14 +3330,12 @@ impl FutsalAnnotatorApp {
                             };
                             self.pan.x += dx;
                         } else {
-                            // Mouse Mode: plain vertical wheel zooms around cursor
                             let factor = (scroll_delta.y * 0.0018).exp();
                             self.apply_cursor_zoom(canvas_rect, pointer_pos, factor);
                         }
                     }
                 }
 
-                // Recompute image size & clamp pan cleanly so image never gets lost off-screen
                 let actual_scale = fit_scale * self.zoom;
                 let img_screen_size =
                     Vec2::new(dims.0 as f32 * actual_scale, dims.1 as f32 * actual_scale);
@@ -2517,8 +3345,7 @@ impl FutsalAnnotatorApp {
                 let max_pan_x = ((total_virtual_w - canvas_rect.width()) * 0.5).max(0.0);
                 let max_pan_y = ((total_virtual_h - canvas_rect.height()) * 0.5).max(0.0);
 
-                // 2. Interactive Horizontal & Vertical Scrollbars (processed before canvas drag!)
-                let scrollbar_consumed = if show_scrollbars && !self.show_export_modal {
+                let scrollbar_consumed = if show_scrollbars && !self.any_modal_open() {
                     self.process_and_paint_scrollbars(
                         ctx,
                         ui,
@@ -2540,18 +3367,16 @@ impl FutsalAnnotatorApp {
                     false
                 };
 
-                // Clamp pan neatly inside virtual bounds
                 self.pan.x = self.pan.x.clamp(-max_pan_x, max_pan_x);
                 self.pan.y = self.pan.y.clamp(-max_pan_y, max_pan_y);
 
-                // 3. Direct pointer panning: Middle-drag, Right-drag, Space+drag, OR Hand Tool [P] 1-finger drag!
                 let middle_down = ctx.input(|i| i.pointer.button_down(PointerButton::Middle));
                 let secondary_down = ctx.input(|i| i.pointer.button_down(PointerButton::Secondary));
                 let primary_down = ctx.input(|i| i.pointer.button_down(PointerButton::Primary));
                 let pan_tool_active = self.active_tool == ActiveTool::Pan;
 
                 let is_panning = !scrollbar_consumed
-                    && !self.show_export_modal
+                    && !self.any_modal_open()
                     && response.hovered()
                     && (middle_down
                         || secondary_down
@@ -2562,7 +3387,10 @@ impl FutsalAnnotatorApp {
                     self.pan = (self.pan + delta)
                         .clamp(Vec2::new(-max_pan_x, -max_pan_y), Vec2::new(max_pan_x, max_pan_y));
                     ctx.set_cursor_icon(CursorIcon::Grabbing);
-                } else if (space_held || pan_tool_active) && response.hovered() && !scrollbar_consumed {
+                } else if (space_held || pan_tool_active)
+                    && response.hovered()
+                    && !scrollbar_consumed
+                {
                     ctx.set_cursor_icon(CursorIcon::Grab);
                 }
 
@@ -2575,7 +3403,6 @@ impl FutsalAnnotatorApp {
                     Rect::from_center_size(canvas_rect.center() + self.pan, img_screen_size);
                 let painter = ui.painter_at(canvas_rect);
 
-                // 4. Paint image texture
                 painter.rect_filled(
                     image_rect.translate(Vec2::new(0.0, 2.0)).expand(2.0),
                     Rounding::same(2.0),
@@ -2588,22 +3415,19 @@ impl FutsalAnnotatorApp {
                     Color32::WHITE,
                 );
 
-                // 5. Compute & process Floating Confirm Bar on selected box + Bottom-Left HUD clicks BEFORE canvas box drag!
-                let hud_consumed = self.process_and_paint_bottom_hud(
-                    ctx,
-                    &painter,
-                    canvas_rect,
-                    dims,
-                    pointer_pos,
-                    scrollbar_consumed,
-                );
+                let hud_consumed =
+                    self.process_bottom_hud_clicks(ctx, canvas_rect, pointer_pos, scrollbar_consumed);
 
-                let confirm_bar_rect =
-                    self.compute_floating_confirm_bar_rect(cur_idx, canvas_rect, image_rect);
+                let peeking_raw = self.boxes_temporarily_hidden();
+
+                let confirm_bar_rect = if peeking_raw {
+                    None
+                } else {
+                    self.compute_floating_confirm_bar_rect(cur_idx, canvas_rect, image_rect)
+                };
                 let confirm_bar_consumed = if let Some(bar_rect) = confirm_bar_rect {
                     self.process_floating_confirm_bar_clicks(
                         ctx,
-                        cur_idx,
                         bar_rect,
                         pointer_pos,
                         scrollbar_consumed || hud_consumed,
@@ -2612,7 +3436,6 @@ impl FutsalAnnotatorApp {
                     false
                 };
 
-                // 6. Process box interactions (Select, Move, Resize, Draw)
                 let pointer_blocked = scrollbar_consumed
                     || hud_consumed
                     || confirm_bar_consumed
@@ -2620,7 +3443,8 @@ impl FutsalAnnotatorApp {
                     || pan_tool_active
                     || middle_down
                     || secondary_down
-                    || self.show_export_modal;
+                    || peeking_raw
+                    || self.any_modal_open();
 
                 if !pointer_blocked {
                     self.process_canvas_box_interactions(
@@ -2632,27 +3456,40 @@ impl FutsalAnnotatorApp {
                     );
                 }
 
-                // 7. Render Roboflow spotlight dimming + boxes + floating labels + handles
-                self.paint_roboflow_boxes(&painter, cur_idx, canvas_rect, image_rect);
+                if peeking_raw {
+                    // Subtle badge in top-left corner while holding Tab / peeking original image
+                    let badge_txt = if self.tab_peek_active {
+                        "RAW IMAGE PEEK (Release Tab to show boxes)"
+                    } else {
+                        "BOXES HIDDEN (Click Eye on right toolbar to show)"
+                    };
+                    let galley =
+                        painter.layout_no_wrap(badge_txt.into(), FontId::proportional(12.0), Color32::WHITE);
+                    let pill = Rect::from_min_size(
+                        canvas_rect.left_top() + Vec2::new(12.0, 12.0),
+                        galley.size() + Vec2::new(16.0, 8.0),
+                    );
+                    painter.rect_filled(pill, Rounding::same(8.0), t.purple);
+                    painter.galley(pill.left_top() + Vec2::new(8.0, 4.0), galley, Color32::WHITE);
+                } else {
+                    self.paint_roboflow_boxes(&painter, cur_idx, canvas_rect, image_rect);
 
-                // 8. Paint floating Confirm [Enter] mini-bar right on the selected box!
-                if let Some(bar_rect) =
-                    self.compute_floating_confirm_bar_rect(cur_idx, canvas_rect, image_rect)
-                {
-                    self.paint_floating_confirm_bar(&painter, cur_idx, bar_rect, pointer_pos);
+                    if let Some(bar_rect) =
+                        self.compute_floating_confirm_bar_rect(cur_idx, canvas_rect, image_rect)
+                    {
+                        self.paint_floating_confirm_bar(&painter, cur_idx, bar_rect, pointer_pos);
+                    }
+
+                    self.paint_draw_overlay(
+                        &painter,
+                        canvas_rect,
+                        image_rect,
+                        dims,
+                        pointer_pos,
+                        space_held || pan_tool_active,
+                    );
                 }
 
-                // 9. Render white dashed crosshairs & live draw preview
-                self.paint_draw_overlay(
-                    &painter,
-                    canvas_rect,
-                    image_rect,
-                    dims,
-                    pointer_pos,
-                    space_held || pan_tool_active,
-                );
-
-                // Re-paint bottom HUD cleanly on top of zoomed image!
                 self.paint_bottom_hud_visuals(&painter, canvas_rect, dims, pointer_pos);
             });
     }
@@ -2669,10 +3506,6 @@ impl FutsalAnnotatorApp {
         }
         self.zoom = new_zoom;
     }
-
-    // ------------------------------------------------------------------------
-    // Interactive Horizontal & Vertical Zoom Scrollbars
-    // ------------------------------------------------------------------------
 
     #[allow(clippy::too_many_arguments)]
     fn process_and_paint_scrollbars(
@@ -2701,7 +3534,6 @@ impl FutsalAnnotatorApp {
         );
         let corner_rect = Rect::from_min_max(canvas_rect.right_bottom(), full_rect.right_bottom());
 
-        // Compute horizontal thumb geometry
         let h_track_len = h_track.width().max(1.0);
         let h_thumb_len =
             ((canvas_rect.width() / total_virtual_w) * h_track_len).clamp(28.0, h_track_len);
@@ -2716,7 +3548,6 @@ impl FutsalAnnotatorApp {
             Vec2::new(h_thumb_len, SCROLLBAR_THICKNESS - 4.0),
         );
 
-        // Compute vertical thumb geometry
         let v_track_len = v_track.height().max(1.0);
         let v_thumb_len =
             ((canvas_rect.height() / total_virtual_h) * v_track_len).clamp(28.0, v_track_len);
@@ -2733,7 +3564,6 @@ impl FutsalAnnotatorApp {
 
         let mut consumed = false;
 
-        // Ongoing scrollbar drag
         match self.interaction {
             CanvasInteraction::ScrollingH { grab_offset_px } => {
                 if primary_down {
@@ -2768,7 +3598,6 @@ impl FutsalAnnotatorApp {
                             let grab = if h_thumb.contains(pos) {
                                 pos.x - h_thumb.left()
                             } else {
-                                // Clicked track -> center thumb on click & start dragging
                                 let new_tx = ((pos.x - h_thumb_len * 0.5 - h_track.left())
                                     / h_travel)
                                     .clamp(0.0, 1.0);
@@ -2803,7 +3632,6 @@ impl FutsalAnnotatorApp {
             }
         }
 
-        // Paint scrollbars cleanly
         let p = ui.painter_at(full_rect);
         p.rect_filled(h_track, Rounding::ZERO, t.scrollbar_track);
         p.rect_filled(v_track, Rounding::ZERO, t.scrollbar_track);
@@ -2837,7 +3665,7 @@ impl FutsalAnnotatorApp {
     }
 
     // ------------------------------------------------------------------------
-    // Floating Confirm [Enter] + Quick Class Mini-Bar on Selected Box
+    // Floating Confirm [Enter] + Copy + Delete Mini-Bar on Selected Box
     // ------------------------------------------------------------------------
 
     fn compute_floating_confirm_bar_rect(
@@ -2846,12 +3674,12 @@ impl FutsalAnnotatorApp {
         canvas_rect: Rect,
         image_rect: Rect,
     ) -> Option<Rect> {
-        if !matches!(self.interaction, CanvasInteraction::None) || self.show_export_modal {
+        if !matches!(self.interaction, CanvasInteraction::None) || self.any_modal_open() {
             return None;
         }
         let sel_idx = self.selected_box?;
         let bbox = self.entries.get(cur_idx)?.boxes.get(sel_idx)?;
-        if self.hidden_classes[bbox.class.id() as usize] {
+        if !self.is_class_visible(bbox.class_id) {
             return None;
         }
 
@@ -2860,13 +3688,12 @@ impl FutsalAnnotatorApp {
             return None;
         }
 
-        let bar_w = 278.0;
+        let bar_w = 276.0;
         let bar_h = 30.0;
-        let x = box_rect
-            .left()
-            .clamp(canvas_rect.left() + 8.0, (canvas_rect.right() - bar_w - 8.0).max(canvas_rect.left() + 8.0));
-
-        // Place right below box, or above box if near bottom HUD / canvas bottom
+        let x = box_rect.left().clamp(
+            canvas_rect.left() + 8.0,
+            (canvas_rect.right() - bar_w - 8.0).max(canvas_rect.left() + 8.0),
+        );
         let y = if box_rect.bottom() + bar_h + 48.0 <= canvas_rect.bottom() {
             box_rect.bottom() + 6.0
         } else {
@@ -2876,30 +3703,32 @@ impl FutsalAnnotatorApp {
         Some(Rect::from_min_size(Pos2::new(x, y), Vec2::new(bar_w, bar_h)))
     }
 
-    fn floating_bar_subrects(&self, bar_rect: Rect) -> ([Rect; 3], Rect, Rect) {
+    fn floating_bar_subrects(&self, bar_rect: Rect) -> (Rect, Rect, Rect, Rect) {
         let y0 = bar_rect.top() + 4.0;
         let y1 = bar_rect.bottom() - 4.0;
-        let mut x = bar_rect.left() + 4.0;
-
-        // 3 quick class pills: `1:ball`, `2:gk`, `3:player`
-        let widths = [46.0, 42.0, 56.0];
-        let mut cls_rects = [Rect::NAN; 3];
-        for i in 0..3 {
-            cls_rects[i] = Rect::from_min_max(Pos2::new(x, y0), Pos2::new(x + widths[i], y1));
-            x += widths[i] + 3.0;
-        }
-
-        x += 3.0;
-        let confirm_rect = Rect::from_min_max(Pos2::new(x, y0), Pos2::new(x + 92.0, y1));
-        let del_rect =
-            Rect::from_min_max(Pos2::new(confirm_rect.right() + 3.0, y0), Pos2::new(bar_rect.right() - 4.0, y1));
-        (cls_rects, confirm_rect, del_rect)
+        // Class cycle button | Copy | OK [Enter] | Delete
+        let class_btn = Rect::from_min_max(
+            Pos2::new(bar_rect.left() + 4.0, y0),
+            Pos2::new(bar_rect.left() + 104.0, y1),
+        );
+        let copy_btn = Rect::from_min_max(
+            Pos2::new(class_btn.right() + 4.0, y0),
+            Pos2::new(class_btn.right() + 50.0, y1),
+        );
+        let confirm_btn = Rect::from_min_max(
+            Pos2::new(copy_btn.right() + 4.0, y0),
+            Pos2::new(copy_btn.right() + 92.0, y1),
+        );
+        let del_btn = Rect::from_min_max(
+            Pos2::new(confirm_btn.right() + 4.0, y0),
+            Pos2::new(bar_rect.right() - 4.0, y1),
+        );
+        (class_btn, copy_btn, confirm_btn, del_btn)
     }
 
     fn process_floating_confirm_bar_clicks(
         &mut self,
         ctx: &Context,
-        cur_idx: usize,
         bar_rect: Rect,
         pointer_pos: Option<Pos2>,
         already_consumed: bool,
@@ -2915,21 +3744,39 @@ impl FutsalAnnotatorApp {
         }
 
         ctx.set_cursor_icon(CursorIcon::PointingHand);
-        let clicked = ctx.input(|i| i.pointer.button_pressed(PointerButton::Primary));
-        if clicked {
-            let (cls_rects, confirm_rect, del_rect) = self.floating_bar_subrects(bar_rect);
-            for (idx, cls) in FutsalClass::ALL.into_iter().enumerate() {
-                if cls_rects[idx].contains(pos) {
-                    let _ = cur_idx;
-                    self.assign_or_select_class(cls);
-                    return true;
+        if ctx.input(|i| i.pointer.button_pressed(PointerButton::Primary)) {
+            let (class_btn, copy_btn, confirm_btn, del_btn) = self.floating_bar_subrects(bar_rect);
+            if class_btn.contains(pos) {
+                // Cycle to the next class in `self.classes` (or focus quick search if >9 classes)
+                if let (Some(cur_idx), Some(sel_idx)) = (self.current_idx, self.selected_box) {
+                    if let Some(cur_cid) = self
+                        .entries
+                        .get(cur_idx)
+                        .and_then(|e| e.boxes.get(sel_idx))
+                        .map(|b| b.class_id)
+                    {
+                        if !self.classes.is_empty() {
+                            let pos_idx = self
+                                .classes
+                                .iter()
+                                .position(|c| c.id == cur_cid)
+                                .unwrap_or(0);
+                            let next_cid = self.classes[(pos_idx + 1) % self.classes.len()].id;
+                            self.assign_or_select_class(next_cid);
+                        }
+                    }
                 }
+                return true;
             }
-            if confirm_rect.contains(pos) {
+            if copy_btn.contains(pos) {
+                self.copy_boxes_to_clipboard(false);
+                return true;
+            }
+            if confirm_btn.contains(pos) {
                 self.confirm_and_deselect_box();
                 return true;
             }
-            if del_rect.contains(pos) {
+            if del_btn.contains(pos) {
                 self.delete_selected_box();
                 return true;
             }
@@ -2964,39 +3811,37 @@ impl FutsalAnnotatorApp {
             Stroke::new(1.2_f32, t.purple_border),
         );
 
-        let (cls_rects, confirm_rect, del_rect) = self.floating_bar_subrects(bar_rect);
-        let short_labels = ["1:ball", "2:gk", "3:player"];
+        let (class_btn, copy_btn, confirm_btn, del_btn) = self.floating_bar_subrects(bar_rect);
 
-        for (idx, cls) in FutsalClass::ALL.into_iter().enumerate() {
-            let r = cls_rects[idx];
-            let active = bbox.class == cls;
-            let hov = pointer_pos.map(|p| r.contains(p)).unwrap_or(false);
-            let bg = if active {
-                cls.color()
-            } else if hov {
-                t.bg_hover
-            } else {
-                t.bg_pill
-            };
-            let fg = if active {
-                cls.pill_text_color()
-            } else {
-                t.text_primary
-            };
-            painter.rect_filled(r, Rounding::same(4.0), bg);
-            painter.text(
-                r.center(),
-                Align2::CENTER_CENTER,
-                short_labels[idx],
-                FontId::proportional(10.8),
-                fg,
-            );
-        }
+        // Class pill (click cycles class)
+        let cls_col = self.class_color(bbox.class_id);
+        let cls_fg = self.class_pill_text_color(bbox.class_id);
+        painter.rect_filled(class_btn, Rounding::same(4.0), cls_col);
+        painter.text(
+            class_btn.center(),
+            Align2::CENTER_CENTER,
+            truncate_filename(&format!("{}: {}", bbox.class_id, self.class_name(bbox.class_id)), 13),
+            FontId::proportional(10.8),
+            cls_fg,
+        );
 
-        // Green Confirm [Enter] button
-        let confirm_hov = pointer_pos.map(|p| confirm_rect.contains(p)).unwrap_or(false);
+        let copy_hov = pointer_pos.map(|p| copy_btn.contains(p)).unwrap_or(false);
         painter.rect_filled(
-            confirm_rect,
+            copy_btn,
+            Rounding::same(4.0),
+            if copy_hov { t.purple_soft } else { t.bg_pill },
+        );
+        painter.text(
+            copy_btn.center(),
+            Align2::CENTER_CENTER,
+            "Copy",
+            FontId::proportional(10.8),
+            t.text_primary,
+        );
+
+        let confirm_hov = pointer_pos.map(|p| confirm_btn.contains(p)).unwrap_or(false);
+        painter.rect_filled(
+            confirm_btn,
             Rounding::same(4.0),
             if confirm_hov {
                 Color32::from_rgb(21, 128, 61)
@@ -3005,22 +3850,21 @@ impl FutsalAnnotatorApp {
             },
         );
         painter.text(
-            confirm_rect.center(),
+            confirm_btn.center(),
             Align2::CENTER_CENTER,
             "OK [Enter]",
-            FontId::proportional(11.2),
+            FontId::proportional(11.0),
             Color32::WHITE,
         );
 
-        // Delete `×` button
-        let del_hov = pointer_pos.map(|p| del_rect.contains(p)).unwrap_or(false);
+        let del_hov = pointer_pos.map(|p| del_btn.contains(p)).unwrap_or(false);
         painter.rect_filled(
-            del_rect,
+            del_btn,
             Rounding::same(4.0),
             if del_hov { t.red_hover_bg } else { t.bg_pill },
         );
         painter.text(
-            del_rect.center(),
+            del_btn.center(),
             Align2::CENTER_CENTER,
             "×",
             FontId::proportional(13.5),
@@ -3048,16 +3892,14 @@ impl FutsalAnnotatorApp {
         (bar, touchpad_btn, fit_btn)
     }
 
-    fn process_and_paint_bottom_hud(
+    fn process_bottom_hud_clicks(
         &mut self,
         ctx: &Context,
-        _painter: &Painter,
         canvas_rect: Rect,
-        _dims: (u32, u32),
         pointer_pos: Option<Pos2>,
         already_consumed: bool,
     ) -> bool {
-        if already_consumed || self.show_export_modal {
+        if already_consumed || self.any_modal_open() {
             return false;
         }
         let Some(pos) = pointer_pos else {
@@ -3073,8 +3915,8 @@ impl FutsalAnnotatorApp {
         }
         if ctx.input(|i| i.pointer.button_pressed(PointerButton::Primary)) {
             if touchpad_btn.contains(pos) {
-                self.touchpad_pan = !self.touchpad_pan;
-                self.trigger_auto_save();
+                self.config.touchpad_pan = !self.config.touchpad_pan;
+                let _ = self.config.save();
                 return true;
             }
             if fit_btn.contains(pos) {
@@ -3113,7 +3955,7 @@ impl FutsalAnnotatorApp {
         );
 
         let tp_hov = pointer_pos.map(|p| touchpad_btn.contains(p)).unwrap_or(false);
-        let (tp_txt, tp_bg, tp_fg) = if self.touchpad_pan {
+        let (tp_txt, tp_bg, tp_fg) = if self.config.touchpad_pan {
             ("Touchpad: 2-Finger Pan", t.purple_soft, t.purple)
         } else {
             ("Mouse: Wheel Zoom", t.bg_pill, t.text_muted)
@@ -3124,7 +3966,7 @@ impl FutsalAnnotatorApp {
             if tp_hov { t.bg_hover } else { tp_bg },
             Stroke::new(
                 1.0_f32,
-                if self.touchpad_pan {
+                if self.config.touchpad_pan {
                     t.purple_border
                 } else {
                     t.border
@@ -3201,7 +4043,7 @@ impl FutsalAnnotatorApp {
                         CanvasInteraction::Resizing {
                             box_idx,
                             handle,
-                            orig_class,
+                            orig_class_id,
                             orig_corners,
                             resized,
                             ..
@@ -3212,7 +4054,7 @@ impl FutsalAnnotatorApp {
                                 clamped_norm.1,
                             );
                             if let Some(updated) =
-                                BBox::from_corners_norm(*orig_class, x0, y0, x1, y1)
+                                BBox::from_corners_norm(*orig_class_id, x0, y0, x1, y1)
                             {
                                 if let Some(slot) = self.entries[cur_idx].boxes.get_mut(*box_idx) {
                                     *slot = updated;
@@ -3241,18 +4083,22 @@ impl FutsalAnnotatorApp {
                         if drawn_rect.width() >= MIN_DRAW_SCREEN_PX
                             && drawn_rect.height() >= MIN_DRAW_SCREEN_PX
                         {
+                            self.ensure_valid_active_class();
                             if let Some(new_box) = BBox::from_corners_norm(
-                                self.active_class,
+                                self.active_class_id,
                                 start_norm.0,
                                 start_norm.1,
                                 current_norm.0,
                                 current_norm.1,
                             ) {
-                                self.hidden_classes[self.active_class.id() as usize] = false;
+                                if let Some(cls) =
+                                    self.classes.iter_mut().find(|c| c.id == self.active_class_id)
+                                {
+                                    cls.visible = true;
+                                }
                                 let entry = &mut self.entries[cur_idx];
                                 entry.push_undo_snapshot();
                                 entry.boxes.push(new_box);
-                                // Select newly drawn box so user can immediately resize edges, change class, or press Enter / OK to confirm!
                                 self.selected_box = Some(entry.boxes.len() - 1);
                                 self.trigger_auto_save();
                             }
@@ -3293,10 +4139,9 @@ impl FutsalAnnotatorApp {
             return;
         }
 
-        // Even in Draw Mode (`W`), if a box was just drawn & selected, allow adjusting its 8 handles or pressing Enter/OK!
         if let Some(sel_idx) = self.selected_box {
             if let Some(sel_box) = self.entries[cur_idx].boxes.get(sel_idx).copied() {
-                if !self.hidden_classes[sel_box.class.id() as usize] {
+                if self.is_class_visible(sel_box.class_id) {
                     let sel_rect = sel_box.to_screen_rect(image_rect);
                     if let Some(handle) = hit_test_resize_handles(sel_rect, pos) {
                         ctx.set_cursor_icon(handle.cursor_icon());
@@ -3306,7 +4151,7 @@ impl FutsalAnnotatorApp {
                             self.interaction = CanvasInteraction::Resizing {
                                 box_idx: sel_idx,
                                 handle,
-                                orig_class: sel_box.class,
+                                orig_class_id: sel_box.class_id,
                                 orig_corners: sel_box.corners_norm(),
                                 pre_drag_snapshot: snapshot,
                                 resized: false,
@@ -3333,12 +4178,14 @@ impl FutsalAnnotatorApp {
             return;
         }
 
-        let hit_box = hit_test_smallest_visible_box(
-            &self.entries[cur_idx].boxes,
-            &self.hidden_classes,
-            image_rect,
-            pos,
-        );
+        let visible_ids: HashSet<u32> = self
+            .classes
+            .iter()
+            .filter(|c| c.visible)
+            .map(|c| c.id)
+            .collect();
+        let hit_box =
+            hit_test_smallest_visible_box(&self.entries[cur_idx].boxes, &visible_ids, image_rect, pos);
         self.hovered_box = hit_box;
 
         if let Some(b_idx) = hit_box {
@@ -3385,10 +4232,10 @@ impl FutsalAnnotatorApp {
         let boxes = &self.entries[cur_idx].boxes;
         let focus_idx = self.selected_box.or(self.hovered_box);
 
-        if self.focus_dim && self.active_tool != ActiveTool::Draw {
+        if self.config.focus_dim && self.active_tool != ActiveTool::Draw {
             if let Some(f_idx) = focus_idx {
                 if let Some(fb) = boxes.get(f_idx) {
-                    if !self.hidden_classes[fb.class.id() as usize] {
+                    if self.is_class_visible(fb.class_id) {
                         let f_rect = fb.to_screen_rect(image_rect).intersect(image_rect);
                         let dim = Color32::from_black_alpha(78);
                         if f_rect.top() > image_rect.top() {
@@ -3438,7 +4285,7 @@ impl FutsalAnnotatorApp {
 
         for pass in 0..2 {
             for (idx, bbox) in boxes.iter().enumerate() {
-                if self.hidden_classes[bbox.class.id() as usize] {
+                if !self.is_class_visible(bbox.class_id) {
                     continue;
                 }
                 let is_selected = self.selected_box == Some(idx);
@@ -3453,7 +4300,7 @@ impl FutsalAnnotatorApp {
                     continue;
                 }
 
-                let color = bbox.class.color();
+                let color = self.class_color(bbox.class_id);
                 let stroke_w: f32 = if is_selected {
                     2.5
                 } else if is_hovered {
@@ -3465,12 +4312,13 @@ impl FutsalAnnotatorApp {
                 painter.rect_filled(
                     rect,
                     Rounding::ZERO,
-                    bbox.class.fill_color(is_selected, is_hovered),
+                    self.class_fill_color(bbox.class_id, is_selected, is_hovered),
                 );
                 painter.rect_stroke(rect, Rounding::ZERO, Stroke::new(stroke_w, color));
 
-                if is_top || self.show_all_labels {
-                    if is_top && !self.show_all_labels {
+                if is_top || self.config.show_all_labels {
+                    let cname = self.class_name(bbox.class_id);
+                    if is_top && !self.config.show_all_labels {
                         let label_pos = Pos2::new(
                             rect.left(),
                             (rect.top() - 20.0).max(canvas_rect.top() + 4.0),
@@ -3479,23 +4327,15 @@ impl FutsalAnnotatorApp {
                         painter.text(
                             label_pos + Vec2::new(1.0, 1.0),
                             Align2::LEFT_TOP,
-                            bbox.class.name(),
+                            &cname,
                             font.clone(),
                             Color32::from_black_alpha(190),
                         );
-                        painter.text(
-                            label_pos,
-                            Align2::LEFT_TOP,
-                            bbox.class.name(),
-                            font,
-                            Color32::WHITE,
-                        );
+                        painter.text(label_pos, Align2::LEFT_TOP, cname, font, Color32::WHITE);
                     } else {
-                        let galley = painter.layout_no_wrap(
-                            bbox.class.name().to_string(),
-                            FontId::proportional(11.0),
-                            bbox.class.pill_text_color(),
-                        );
+                        let pill_fg = self.class_pill_text_color(bbox.class_id);
+                        let galley =
+                            painter.layout_no_wrap(cname, FontId::proportional(11.0), pill_fg);
                         let pill_size = galley.size() + Vec2::new(8.0, 3.0);
                         let pill_y = if rect.top() - pill_size.y >= canvas_rect.top() + 2.0 {
                             rect.top() - pill_size.y
@@ -3508,7 +4348,7 @@ impl FutsalAnnotatorApp {
                         painter.galley(
                             Pos2::new(pill_rect.left() + 4.0, pill_rect.top() + 1.5),
                             galley,
-                            bbox.class.pill_text_color(),
+                            pill_fg,
                         );
                     }
                 }
@@ -3538,12 +4378,13 @@ impl FutsalAnnotatorApp {
         pointer_pos: Option<Pos2>,
         pan_active: bool,
     ) {
-        let color = self.active_class.color();
+        let color = self.class_color(self.active_class_id);
+        let pill_fg = self.class_pill_text_color(self.active_class_id);
         let is_drawing = matches!(self.interaction, CanvasInteraction::Drawing { .. });
 
         if (self.active_tool == ActiveTool::Draw || is_drawing)
             && !pan_active
-            && !self.show_export_modal
+            && !self.any_modal_open()
         {
             if let Some(pos) = pointer_pos {
                 if canvas_rect.contains(pos) {
@@ -3587,12 +4428,13 @@ impl FutsalAnnotatorApp {
 
             let pw = ((current_norm.0 - start_norm.0).abs() * dims.0 as f32).round() as u32;
             let ph = ((current_norm.1 - start_norm.1).abs() * dims.1 as f32).round() as u32;
-            let tag = format!("{}  {}×{}px", self.active_class.name(), pw, ph);
-            let galley = painter.layout_no_wrap(
-                tag,
-                FontId::proportional(11.5),
-                self.active_class.pill_text_color(),
+            let tag = format!(
+                "{}  {}×{}px",
+                self.class_name(self.active_class_id),
+                pw,
+                ph
             );
+            let galley = painter.layout_no_wrap(tag, FontId::proportional(11.5), pill_fg);
             let pill_rect = Rect::from_min_size(
                 Pos2::new(rect.left(), (rect.top() - 20.0).max(canvas_rect.top() + 4.0)),
                 galley.size() + Vec2::new(8.0, 3.0),
@@ -3601,14 +4443,21 @@ impl FutsalAnnotatorApp {
             painter.galley(
                 Pos2::new(pill_rect.left() + 4.0, pill_rect.top() + 1.5),
                 galley,
-                self.active_class.pill_text_color(),
+                pill_fg,
             );
         }
     }
 
-    fn render_empty_welcome_state(&mut self, ui: &mut Ui, canvas_rect: Rect) {
+    // ------------------------------------------------------------------------
+    // 7. Welcome Screen with OS-Persisted Recent Projects & Quick Preset Picker
+    // ------------------------------------------------------------------------
+
+    fn render_welcome_and_recent_projects(&mut self, ui: &mut Ui, canvas_rect: Rect) {
         let t = self.theme();
-        let card_rect = Rect::from_center_size(canvas_rect.center(), Vec2::new(470.0, 275.0));
+        let has_recents = !self.config.recent_projects.is_empty();
+        let card_h = if has_recents { 420.0 } else { 270.0 };
+        let card_rect = Rect::from_center_size(canvas_rect.center(), Vec2::new(540.0, card_h));
+
         let painter = ui.painter();
         painter.rect_filled(
             card_rect.translate(Vec2::new(0.0, 3.0)),
@@ -3622,69 +4471,149 @@ impl FutsalAnnotatorApp {
             Stroke::new(1.0_f32, t.border),
         );
 
+        let mut open_recent: Option<PathBuf> = None;
+        let mut remove_recent: Option<PathBuf> = None;
+        let mut preset_pick: Option<ClassPreset> = None;
+
         let mut child = ui.new_child(
             egui::UiBuilder::new()
-                .max_rect(card_rect.shrink(28.0))
+                .max_rect(card_rect.shrink(24.0))
                 .layout(Layout::top_down(Align::Center)),
         );
-        child.add_space(6.0);
         child.label(
-            RichText::new("Futsal YOLO Annotator")
+            RichText::new("label-rs — Fast YOLO Labeling Studio")
                 .strong()
                 .size(20.0)
                 .color(t.text_primary),
         );
-        child.add_space(6.0);
+        child.add_space(4.0);
         child.label(
             RichText::new(
-                "Drop a dataset folder, images (.jpg, .jpeg, .png), or data.yaml here.\nMatching YOLO .txt labels will load automatically.",
+                "Drop any dataset folder, images (.jpg/.png), or data.yaml here to start.",
             )
-            .size(13.0)
+            .size(12.8)
             .color(t.text_muted),
         );
-        child.add_space(20.0);
+        child.add_space(14.0);
 
-        let open_btn = egui::Button::new(
-            RichText::new("Open Dataset Folder")
-                .strong()
-                .size(14.0)
-                .color(Color32::WHITE),
-        )
-        .fill(t.purple)
-        .rounding(Rounding::same(8.0))
-        .min_size(Vec2::new(210.0, 38.0));
-
-        if child.add(open_btn).clicked() {
-            self.open_folder_dialog();
-        }
-
-        child.add_space(20.0);
         child.horizontal(|ui| {
-            ui.add_space(56.0);
-            for cls in FutsalClass::ALL {
-                let (r, _) = ui.allocate_exact_size(Vec2::new(96.0, 24.0), Sense::hover());
-                let p = ui.painter();
-                p.rect_filled(r, Rounding::same(12.0), t.bg_pill);
-                let c = Pos2::new(r.left() + 12.0, r.center().y);
-                p.circle_filled(c, 4.5, cls.color());
-                p.circle_stroke(
-                    c,
-                    4.5,
-                    Stroke::new(1.2_f32, Color32::from_rgb(17, 24, 39)),
-                );
-                p.text(
-                    Pos2::new(c.x + 10.0, r.center().y),
-                    Align2::LEFT_CENTER,
-                    format!("{}: {}", cls.id(), cls.name()),
-                    FontId::proportional(11.5),
-                    t.text_primary,
-                );
+            ui.add_space(80.0);
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new("Open Dataset Folder")
+                            .strong()
+                            .size(13.5)
+                            .color(Color32::WHITE),
+                    )
+                    .fill(t.purple)
+                    .rounding(Rounding::same(8.0))
+                    .min_size(Vec2::new(190.0, 36.0)),
+                )
+                .clicked()
+            {
+                self.open_folder_dialog();
+            }
+
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new("Configure Classes")
+                            .size(13.0)
+                            .color(t.text_primary),
+                    )
+                    .fill(t.bg_pill)
+                    .stroke(Stroke::new(1.0_f32, t.border))
+                    .rounding(Rounding::same(8.0))
+                    .min_size(Vec2::new(140.0, 36.0)),
+                )
+                .clicked()
+            {
+                self.show_class_manager = true;
             }
         });
+
+        child.add_space(12.0);
+        child.horizontal(|ui| {
+            ui.add_space(28.0);
+            ui.label(RichText::new("Quick Preset:").size(11.5).color(t.text_muted));
+            for pre in &self.builtin_presets {
+                let short = pre.name.split('(').next().unwrap_or(&pre.name).trim();
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new(short).size(11.2).color(t.purple))
+                            .fill(t.purple_soft)
+                            .rounding(Rounding::same(10.0)),
+                    )
+                    .clicked()
+                {
+                    preset_pick = Some(pre.clone());
+                }
+            }
+        });
+
+        if has_recents {
+            child.add_space(12.0);
+            child.separator();
+            child.add_space(6.0);
+            child.with_layout(Layout::top_down(Align::LEFT), |ui| {
+                ui.label(
+                    RichText::new("Recent Projects")
+                        .strong()
+                        .size(13.0)
+                        .color(t.text_primary),
+                );
+                ui.add_space(4.0);
+                ScrollArea::vertical()
+                    .id_salt("lrs_welcome_recents")
+                    .max_height(155.0)
+                    .show(ui, |ui| {
+                        for rp in &self.config.recent_projects {
+                            ui.horizontal(|ui| {
+                                let btn = egui::Button::new(
+                                    RichText::new(format!(
+                                        "{}   ({} frames)  —  {}",
+                                        rp.name,
+                                        rp.frame_count,
+                                        truncate_filename(&rp.path.display().to_string(), 38)
+                                    ))
+                                    .size(12.0)
+                                    .color(t.text_primary),
+                                )
+                                .fill(t.bg_pill)
+                                .rounding(Rounding::same(6.0))
+                                .min_size(Vec2::new(ui.available_width() - 32.0, 28.0));
+
+                                if ui.add(btn).clicked() {
+                                    open_recent = Some(rp.path.clone());
+                                }
+                                if ui
+                                    .small_button("×")
+                                    .on_hover_text("Remove from Recent Projects")
+                                    .clicked()
+                                {
+                                    remove_recent = Some(rp.path.clone());
+                                }
+                            });
+                            ui.add_space(2.0);
+                        }
+                    });
+            });
+        }
+
+        if let Some(pre) = preset_pick {
+            self.apply_preset(&pre);
+        }
+        if let Some(p) = remove_recent {
+            self.config.remove_recent_project(&p);
+        }
+        if let Some(p) = open_recent {
+            self.import_paths(&[p]);
+        }
     }
 
     // ------------------------------------------------------------------------
-    // 6. Export Modal & File Drop Overlay
+    // 8. Roboflow Export Modal & Drop Overlay
     // ------------------------------------------------------------------------
 
     fn render_export_modal(&mut self, ctx: &Context) {
@@ -3694,21 +4623,25 @@ impl FutsalAnnotatorApp {
         let t = self.theme();
 
         let screen = ctx.screen_rect();
-        ctx.layer_painter(egui::LayerId::new(
-            egui::Order::Middle,
-            Id::new("rf_export_backdrop"),
-        ))
-        .rect_filled(screen, Rounding::ZERO, Color32::from_black_alpha(110));
+        egui::Area::new(Id::new("lrs_export_backdrop"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .interactable(true)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter()
+                    .rect_filled(rect, Rounding::ZERO, Color32::from_black_alpha(115));
+            });
 
         let total = self.entries.len();
         let reviewed = self.entries.iter().filter(|e| e.status.is_reviewed()).count();
 
         let mut open = self.show_export_modal;
-        egui::Window::new("Export for Roboflow (YOLOv8 / YOLOv11)")
+        let win_resp = egui::Window::new("Export YOLO Dataset (Roboflow / Ultralytics Ready)")
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .fixed_size(Vec2::new(420.0, 0.0))
+            .fixed_size(Vec2::new(430.0, 0.0))
             .frame(
                 egui::Frame::window(&ctx.style())
                     .fill(t.bg_panel)
@@ -3719,7 +4652,7 @@ impl FutsalAnnotatorApp {
             .open(&mut open)
             .show(ctx, |ui| {
                 ui.label(
-                    RichText::new("Select which frames to export:")
+                    RichText::new("Select frames to export:")
                         .strong()
                         .size(13.0)
                         .color(t.text_primary),
@@ -3750,15 +4683,18 @@ impl FutsalAnnotatorApp {
                     .inner_margin(Margin::same(10.0))
                     .show(ui, |ui| {
                         ui.label(
-                            RichText::new("Output Folder Structure (Roboflow Upload Ready)")
-                                .strong()
-                                .size(11.5)
-                                .color(t.text_primary),
+                            RichText::new(format!(
+                                "Output Structure ({} Dynamic Classes)",
+                                self.classes.len()
+                            ))
+                            .strong()
+                            .size(11.5)
+                            .color(t.text_primary),
                         );
                         ui.add_space(4.0);
                         ui.label(
                             RichText::new(
-                                "• images/  — original filenames preserved\n• labels/  — normalized 6-decimal YOLO .txt (empty .txt for 0-object frames)\n• data.yaml — nc: 3, names: ['ball', 'goalkeeper', 'player']",
+                                "• images/  — original filenames preserved\n• labels/  — normalized 6-decimal YOLO .txt (empty .txt for 0-object frames)\n• data.yaml — generated automatically from your active class schema",
                             )
                             .size(11.5)
                             .color(t.text_muted),
@@ -3818,6 +4754,10 @@ impl FutsalAnnotatorApp {
                 });
             });
 
+        if let Some(ir) = win_resp {
+            ctx.move_to_top(ir.response.layer_id);
+        }
+
         if !open {
             self.show_export_modal = false;
         }
@@ -3831,7 +4771,7 @@ impl FutsalAnnotatorApp {
         let screen = ctx.screen_rect();
         let painter = ctx.layer_painter(egui::LayerId::new(
             egui::Order::Foreground,
-            Id::new("rf_drop_overlay"),
+            Id::new("lrs_drop_overlay"),
         ));
         painter.rect_filled(
             screen,
@@ -3860,11 +4800,11 @@ impl FutsalAnnotatorApp {
     }
 }
 
-impl eframe::App for FutsalAnnotatorApp {
+impl eframe::App for LabelRsApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
-        if self.applied_dark_mode != Some(self.dark_mode) {
-            apply_theme_visuals(ctx, self.dark_mode);
-            self.applied_dark_mode = Some(self.dark_mode);
+        if self.applied_dark_mode != Some(self.config.dark_mode) {
+            apply_theme_visuals(ctx, self.config.dark_mode);
+            self.applied_dark_mode = Some(self.config.dark_mode);
         }
 
         self.poll_decoded_images(ctx);
@@ -3876,18 +4816,19 @@ impl eframe::App for FutsalAnnotatorApp {
         self.render_left_sidebar(ctx);
         self.render_right_tool_rail(ctx);
         self.render_center_canvas(ctx);
+        self.render_class_manager_modal(ctx);
         self.render_export_modal(ctx);
         self.render_drop_hover_overlay(ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        let _ = self.config.save();
         if !self.entries.is_empty() {
             let _ = save_workspace_progress(
                 self.dataset_root.as_deref(),
                 &mut self.entries,
+                &self.classes,
                 self.current_idx,
-                self.dark_mode,
-                self.touchpad_pan,
                 true,
             );
         }
@@ -3931,7 +4872,7 @@ fn tool_rail_button(
     tooltip: &str,
     draw_icon: impl FnOnce(&Painter, Rect, Color32),
 ) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(35.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
     let hovered = enabled && resp.hovered();
 
     let (bg, fg, border) = if !enabled {
@@ -3946,7 +4887,7 @@ fn tool_rail_button(
 
     let painter = ui.painter();
     painter.rect(rect, Rounding::same(7.0), bg, border);
-    draw_icon(painter, rect.shrink(8.5), fg);
+    draw_icon(painter, rect.shrink(8.0), fg);
 
     let clicked = enabled && resp.clicked();
     let _ = resp.on_hover_text(tooltip);
@@ -3986,7 +4927,6 @@ fn draw_bbox_icon(p: &Painter, r: Rect, c: Color32) {
 fn draw_pan_arrows_icon(p: &Painter, r: Rect, c: Color32) {
     let s = Stroke::new(1.6_f32, c);
     let m = r.center();
-    // 4-way cross + arrowheads
     p.line_segment([Pos2::new(r.left() + 1.0, m.y), Pos2::new(r.right() - 1.0, m.y)], s);
     p.line_segment([Pos2::new(m.x, r.top() + 1.0), Pos2::new(m.x, r.bottom() - 1.0)], s);
     let a = 2.6;
@@ -4096,6 +5036,17 @@ fn draw_undo_icon(p: &Painter, r: Rect, c: Color32) {
     p.line_segment([Pos2::new(r.left() + 2.0, y_top), Pos2::new(r.left() + 6.0, y_top + 3.5)], s);
 }
 
+fn draw_redo_icon(p: &Painter, r: Rect, c: Color32) {
+    let s = Stroke::new(1.6_f32, c);
+    let y_top = r.top() + 5.0;
+    let y_bot = r.bottom() - 4.0;
+    p.line_segment([Pos2::new(r.left() + 3.0, y_top), Pos2::new(r.right() - 2.0, y_top)], s);
+    p.line_segment([Pos2::new(r.left() + 3.0, y_top), Pos2::new(r.left() + 3.0, y_bot)], s);
+    p.line_segment([Pos2::new(r.left() + 3.0, y_bot), Pos2::new(r.center().x + 2.0, y_bot)], s);
+    p.line_segment([Pos2::new(r.right() - 2.0, y_top), Pos2::new(r.right() - 6.0, y_top - 3.5)], s);
+    p.line_segment([Pos2::new(r.right() - 2.0, y_top), Pos2::new(r.right() - 6.0, y_top + 3.5)], s);
+}
+
 fn draw_check_icon(p: &Painter, r: Rect, c: Color32) {
     let s = Stroke::new(1.9_f32, c);
     let p1 = Pos2::new(r.left() + 2.0, r.center().y + 1.0);
@@ -4171,17 +5122,12 @@ fn current_hms_string() -> String {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    // Display UTC+7 local Vietnam clock cleanly (`HH:MM:SS`)
     let local_secs = (secs + 7 * 3600) % 86400;
     let hh = local_secs / 3600;
     let mm = (local_secs % 3600) / 60;
     let ss = local_secs % 60;
     format!("{hh:02}:{mm:02}:{ss:02}")
 }
-
-// ----------------------------------------------------------------------------
-// Geometry & Hit-Testing Helpers
-// ----------------------------------------------------------------------------
 
 #[inline]
 fn screen_to_raw_norm(pos: Pos2, image_rect: Rect) -> (f32, f32) {
@@ -4217,13 +5163,13 @@ fn hit_test_resize_handles(box_rect: Rect, pointer: Pos2) -> Option<ResizeHandle
 
 fn hit_test_smallest_visible_box(
     boxes: &[BBox],
-    hidden_classes: &[bool; 3],
+    visible_ids: &HashSet<u32>,
     image_rect: Rect,
     pointer: Pos2,
 ) -> Option<usize> {
     let mut best: Option<(usize, f32)> = None;
     for (idx, bbox) in boxes.iter().enumerate() {
-        if hidden_classes[bbox.class.id() as usize] {
+        if !visible_ids.contains(&bbox.class_id) {
             continue;
         }
         let rect = bbox.to_screen_rect(image_rect).expand(2.5);

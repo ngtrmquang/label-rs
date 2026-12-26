@@ -1,28 +1,28 @@
 pub mod export;
 pub mod yolo;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::io::yolo::{
-    find_matching_label_path, find_nearby_data_yaml, format_yolo_labels, load_and_verify_data_yaml,
-    parse_yolo_label_file,
+    find_matching_label_path, find_nearby_data_yaml, format_yolo_labels,
+    load_classes_from_data_yaml, parse_yolo_label_file,
 };
-use crate::model::{DataYamlVerification, ImageEntry, SavedImageRecord, WorkspaceProgressFile};
+use crate::model::{ClassDef, ImageEntry, SavedImageRecord, WorkspaceProgressFile};
+use crate::presets::{futsal_preset, palette_color};
 
-/// Filename used to persist local workspace progress automatically inside the dataset root.
-pub const WORKSPACE_SAVE_FILENAME: &str = ".futsal_workspace.json";
+/// Dataset-local workspace progress file (stores boxes, review status, and project class schema).
+/// Global app settings (`dark_mode`, `touchpad_pan`, `recent_projects`) live in OS `AppConfig`.
+pub const WORKSPACE_SAVE_FILENAME: &str = ".label_rs_workspace.json";
 
-/// Result of importing a folder or dropped file selection.
 pub struct LoadedDataset {
     pub root_dir: Option<PathBuf>,
     pub entries: Vec<ImageEntry>,
-    pub data_yaml: Option<DataYamlVerification>,
+    pub classes: Vec<ClassDef>,
+    pub classes_source_note: String,
     pub restored_count: usize,
     pub last_selected_key: Option<String>,
-    pub saved_dark_mode: Option<bool>,
-    pub saved_touchpad_pan: Option<bool>,
     pub skipped_label_lines: usize,
 }
 
@@ -40,9 +40,13 @@ pub fn is_yaml_file(path: &Path) -> bool {
     matches!(ext.to_ascii_lowercase().as_str(), "yaml" | "yml")
 }
 
-/// Scans one or more folders / image files (plus optional `data.yaml`), matches YOLO `.txt` labels,
-/// and merges any previously auto-saved `.futsal_workspace.json` state.
-pub fn load_dataset_from_paths(paths: &[PathBuf]) -> Result<LoadedDataset, String> {
+/// Scans folders / image files, loads matching YOLO `.txt` labels, resolves project classes from
+/// `.label_rs_workspace.json` or `data.yaml` (or `fallback_classes`), and auto-adds placeholder
+/// classes for any higher class IDs discovered in `.txt` files so zero boxes are ever lost.
+pub fn load_dataset_from_paths(
+    paths: &[PathBuf],
+    fallback_classes: &[ClassDef],
+) -> Result<LoadedDataset, String> {
     if paths.is_empty() {
         return Err("No paths provided.".to_string());
     }
@@ -88,17 +92,36 @@ pub fn load_dataset_from_paths(paths: &[PathBuf]) -> Result<LoadedDataset, Strin
     }
 
     let root_dir = compute_common_root(&image_paths).or(first_dir);
+    let saved_ws = load_workspace_progress(root_dir.as_deref());
 
     let yaml_path = explicit_yaml.or_else(|| root_dir.as_deref().and_then(find_nearby_data_yaml));
-    let data_yaml = yaml_path
+    let yaml_classes = yaml_path
         .as_deref()
-        .and_then(|yp| load_and_verify_data_yaml(yp).ok());
+        .and_then(|yp| load_classes_from_data_yaml(yp).ok());
 
-    let saved_ws = load_workspace_progress(root_dir.as_deref());
+    let (mut classes, classes_source_note) = if let Some(ws_classes) = saved_ws
+        .as_ref()
+        .filter(|ws| !ws.classes.is_empty())
+        .map(|ws| ws.classes.clone())
+    {
+        (ws_classes, "workspace".to_string())
+    } else if let Some(yc) = yaml_classes {
+        let yn = yaml_path
+            .as_deref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "data.yaml".to_string());
+        (yc, yn)
+    } else if !fallback_classes.is_empty() {
+        (fallback_classes.to_vec(), "active preset".to_string())
+    } else {
+        (futsal_preset().classes, "Futsal preset".to_string())
+    };
 
     let mut entries = Vec::with_capacity(image_paths.len());
     let mut restored_count = 0usize;
     let mut skipped_label_lines = 0usize;
+    let mut discovered_ids = BTreeSet::new();
 
     for img_path in image_paths {
         let file_name = img_path
@@ -110,7 +133,7 @@ pub fn load_dataset_from_paths(paths: &[PathBuf]) -> Result<LoadedDataset, Strin
         let label_path = find_matching_label_path(&img_path);
 
         let (boxes, skipped) = match &label_path {
-            Some(lp) => parse_yolo_label_file(lp, None).unwrap_or_else(|_| (Vec::new(), 0)),
+            Some(lp) => parse_yolo_label_file(lp).unwrap_or_else(|_| (Vec::new(), 0)),
             None => (Vec::new(), 0),
         };
         skipped_label_lines += skipped;
@@ -129,21 +152,35 @@ pub fn load_dataset_from_paths(paths: &[PathBuf]) -> Result<LoadedDataset, Strin
             }
         }
 
+        for b in &entry.boxes {
+            discovered_ids.insert(b.class_id);
+        }
+
         entries.push(entry);
     }
 
-    let saved_dark_mode = saved_ws.as_ref().map(|ws| ws.dark_mode);
-    let saved_touchpad_pan = saved_ws.as_ref().map(|ws| ws.touchpad_pan);
+    // Ensure every class_id present in loaded `.txt` labels has a ClassDef entry
+    let known_ids: HashSet<u32> = classes.iter().map(|c| c.id).collect();
+    for id in discovered_ids {
+        if !known_ids.contains(&id) {
+            classes.push(ClassDef::new(
+                id,
+                format!("class_{id}"),
+                palette_color(id as usize),
+            ));
+        }
+    }
+    classes.sort_by_key(|c| c.id);
+
     let last_selected_key = saved_ws.and_then(|ws| ws.last_selected_key);
 
     Ok(LoadedDataset {
         root_dir,
         entries,
-        data_yaml,
+        classes,
+        classes_source_note,
         restored_count,
         last_selected_key,
-        saved_dark_mode,
-        saved_touchpad_pan,
         skipped_label_lines,
     })
 }
@@ -214,7 +251,6 @@ pub fn load_workspace_progress(root_dir: Option<&Path>) -> Option<WorkspaceProgr
     serde_json::from_str(&content).ok()
 }
 
-/// Resolves the target YOLO `.txt` path to write live label backups for `entry`.
 fn resolve_target_label_path(entry: &ImageEntry, root_dir: Option<&Path>) -> PathBuf {
     if let Some(existing) = &entry.source_label_path {
         return existing.clone();
@@ -227,7 +263,6 @@ fn resolve_target_label_path(entry: &ImageEntry, root_dir: Option<&Path>) -> Pat
         .unwrap_or_else(|| "frame".to_string());
     let txt_name = format!("{stem}.txt");
 
-    // If image sits inside an `images/` or `frames/` folder, place `.txt` in sibling `labels/`
     if let Some(parent) = entry.image_path.parent() {
         let parent_name = parent
             .file_name()
@@ -248,12 +283,10 @@ fn resolve_target_label_path(entry: &ImageEntry, root_dir: Option<&Path>) -> Pat
     entry.image_path.with_file_name(txt_name)
 }
 
-/// Saves a single frame's YOLO `.txt` label file immediately on disk so edits are backed up in real time.
 pub fn sync_single_entry_yolo_label(
     entry: &mut ImageEntry,
     root_dir: Option<&Path>,
 ) -> Result<Option<PathBuf>, String> {
-    // Write `.txt` if the frame has boxes, is reviewed, or already had a `.txt` file on disk
     if entry.boxes.is_empty() && !entry.status.is_reviewed() && entry.source_label_path.is_none() {
         return Ok(None);
     }
@@ -264,20 +297,20 @@ pub fn sync_single_entry_yolo_label(
             .map_err(|e| format!("Failed creating {}: {e}", parent.display()))?;
     }
 
-    let (formatted, _) = format_yolo_labels(&entry.boxes);
+    let (formatted, _) = format_yolo_labels(&entry.boxes, None);
     fs::write(&target_path, formatted)
         .map_err(|e| format!("Failed writing {}: {e}", target_path.display()))?;
     entry.source_label_path = Some(target_path.clone());
     Ok(Some(target_path))
 }
 
-/// Crash-safe atomic save of `.futsal_workspace.json` AND optional full sync of all YOLO `.txt` files.
+/// Atomically persists dataset-specific workspace state (`.label_rs_workspace.json`)
+/// AND writes live YOLO `.txt` label backups on disk.
 pub fn save_workspace_progress(
     root_dir: Option<&Path>,
     entries: &mut [ImageEntry],
+    classes: &[ClassDef],
     selected_idx: Option<usize>,
-    dark_mode: bool,
-    touchpad_pan: bool,
     sync_all_txt: bool,
 ) -> Result<(PathBuf, usize), String> {
     if entries.is_empty() {
@@ -315,13 +348,12 @@ pub fn save_workspace_progress(
         .map(|e| e.rel_key.clone());
 
     let doc = WorkspaceProgressFile {
-        version: 2,
+        version: 1,
         dataset_root: root_dir
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_default(),
         last_selected_key,
-        dark_mode,
-        touchpad_pan,
+        classes: classes.to_vec(),
         images,
     };
 
@@ -347,76 +379,68 @@ pub fn save_workspace_progress(
 mod tests {
     use super::*;
     use crate::io::yolo::generate_roboflow_data_yaml;
-    use crate::model::{BBox, DataYamlVerificationKind, FutsalClass, ReviewStatus};
+    use crate::model::{BBox, ReviewStatus};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
-    fn loads_parallel_labels_syncs_live_txt_and_restores_workspace_autosave() {
+    fn auto_loads_classes_from_data_yaml_and_discovers_extra_ids() {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root = std::env::temp_dir().join(format!("futsal_ws_test_{nonce}"));
+        let root = std::env::temp_dir().join(format!("label_rs_io_{nonce}"));
         let imgs = root.join("images");
         let lbls = root.join("labels");
         fs::create_dir_all(&imgs).unwrap();
         fs::create_dir_all(&lbls).unwrap();
 
-        fs::write(root.join("data.yaml"), generate_roboflow_data_yaml()).unwrap();
-        fs::write(imgs.join("frame_001.jpg"), b"jpg1").unwrap();
-        fs::write(imgs.join("frame_002.png"), b"png2").unwrap();
-        fs::write(imgs.join("frame_003.jpeg"), b"jpg3").unwrap();
-
+        let custom_classes = vec![
+            ClassDef::new(0, "helmet", [255, 200, 0]),
+            ClassDef::new(1, "vest", [0, 200, 100]),
+        ];
         fs::write(
-            lbls.join("frame_001.txt"),
-            "0 0.400000 0.600000 0.030000 0.040000\n2 0.500000 0.500000 0.120000 0.280000\n",
+            root.join("data.yaml"),
+            generate_roboflow_data_yaml(&custom_classes),
         )
         .unwrap();
-        fs::write(lbls.join("frame_002.txt"), "").unwrap();
+        fs::write(imgs.join("site_01.jpg"), b"jpg").unwrap();
+        // Label file contains ID 0 and an undocumented ID 5 -> must keep ID 5 as `class_5`
+        fs::write(
+            lbls.join("site_01.txt"),
+            "0 0.5 0.5 0.2 0.2\n5 0.3 0.3 0.1 0.1\n",
+        )
+        .unwrap();
 
-        let mut loaded = load_dataset_from_paths(std::slice::from_ref(&root)).unwrap();
-        assert_eq!(loaded.entries.len(), 3);
-        assert_eq!(loaded.entries[0].boxes.len(), 2);
-        assert_eq!(loaded.entries[1].boxes.len(), 0);
-        assert_eq!(loaded.entries[2].boxes.len(), 0);
-        assert!(matches!(
-            loaded.data_yaml.as_ref().unwrap().kind,
-            DataYamlVerificationKind::ExactMatch
-        ));
+        let mut loaded = load_dataset_from_paths(std::slice::from_ref(&root), &[]).unwrap();
+        assert_eq!(loaded.classes.len(), 3);
+        assert_eq!(loaded.classes[0].name, "helmet");
+        assert_eq!(loaded.classes[1].name, "vest");
+        assert_eq!(loaded.classes[2].id, 5);
+        assert_eq!(loaded.classes[2].name, "class_5");
 
-        loaded.entries[2].boxes.push(BBox {
-            class: FutsalClass::Ball,
-            x_center: 0.75,
-            y_center: 0.80,
-            width: 0.025,
-            height: 0.025,
+        loaded.entries[0].boxes.push(BBox {
+            class_id: 1,
+            x_center: 0.7,
+            y_center: 0.7,
+            width: 0.15,
+            height: 0.25,
         });
-        loaded.entries[2].status = ReviewStatus::Reviewed;
+        loaded.entries[0].status = ReviewStatus::Reviewed;
+        loaded.classes[2].name = "cone".to_string();
 
-        let (_, txt_written) = save_workspace_progress(
+        save_workspace_progress(
             loaded.root_dir.as_deref(),
             &mut loaded.entries,
-            Some(2),
-            true,
-            true,
+            &loaded.classes,
+            Some(0),
             true,
         )
         .unwrap();
-        assert!(txt_written >= 2);
-        // Live YOLO .txt file for frame_003 was also persisted directly on disk!
-        assert!(lbls.join("frame_003.txt").is_file());
 
-        let reloaded = load_dataset_from_paths(std::slice::from_ref(&root)).unwrap();
-        assert_eq!(reloaded.restored_count, 3);
-        assert_eq!(reloaded.saved_dark_mode, Some(true));
-        assert_eq!(reloaded.saved_touchpad_pan, Some(true));
-        assert_eq!(reloaded.entries[2].status, ReviewStatus::Reviewed);
-        assert_eq!(reloaded.entries[2].boxes.len(), 1);
-        assert_eq!(reloaded.entries[2].boxes[0].class, FutsalClass::Ball);
-        assert_eq!(
-            reloaded.last_selected_key.as_deref(),
-            Some("frame_003.jpeg")
-        );
+        let reloaded = load_dataset_from_paths(std::slice::from_ref(&root), &[]).unwrap();
+        assert_eq!(reloaded.classes[2].name, "cone");
+        assert_eq!(reloaded.entries[0].boxes.len(), 3);
+        assert_eq!(reloaded.entries[0].status, ReviewStatus::Reviewed);
 
         let _ = fs::remove_dir_all(&root);
     }

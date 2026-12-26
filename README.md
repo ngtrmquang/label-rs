@@ -1,47 +1,16 @@
-# Futsal Annotator
+# label-rs
 
-Lightweight, fast native desktop bounding-box annotation and review tool written in **Rust** (`egui` + `eframe`), designed for **Futsal YOLO datasets** with full **Roboflow YOLOv8 / YOLOv11** import & export compatibility.
+Fast, lightweight native desktop YOLO bounding-box labeling & review studio written in **Rust** (`egui` + `eframe`), with a **Dynamic Class Manager**, **1-Click Presets**, **Video Frame Propagation**, and strict **Roboflow / Ultralytics YOLOv8–YOLOv11** import & export compatibility.
 
-## Classes (Fixed Roboflow Schema)
-
-| ID | Class | Shortcut | Color |
-| :-: | :--- | :-: | :--- |
-| `0` | `ball` | `1` | Lime-Yellow (`#CCFF00`) |
-| `1` | `goalkeeper` | `2` | Crimson (`#E6005C`) |
-| `2` | `player` | `3` | Magenta (`#D900FF`) |
-
-## Features
-- **Roboflow-style UI with Light & Dark Mode (`T`):** Clean `Annotations` (`Classes` | `Layers`) + `Frames` sidebar, spotlight focus (`H`), dashed crosshairs, and slim right vector tool rail.
-- **Fast 1080p/4K Frame Inspection:** Background multi-threaded image prefetcher + 512 MB LRU GPU texture cache for instant frame switching.
-- **Laptop Touchpad & Mouse Friendly:**
-  - Pinch-to-zoom (`Ctrl + Scroll`) + 2-finger touchpad pan in 4 directions (`Touchpad: 2-Finger Pan` toggleable with `Mouse: Wheel Zoom`).
-  - Interactive horizontal & vertical scrollbars when zoomed in, plus Hand/Pan tool (`P`) for 1-finger dragging.
-- **Quick Confirm Workflow:** Draw or adjust box edges, then press **`Enter`** (or click **`OK [Enter]`** on the floating bar) to confirm and exit selection cleanly.
-- **Crash-Safe Dual Auto-Save (`Ctrl + S`):** Automatically persists both `.futsal_workspace.json` (review badges, active frame, preferences) and live YOLO `.txt` label files under `labels/`.
-- **Strict Roboflow Export:** One-click **Export for Roboflow** (`All images` or `Reviewed only`) generating `images/`, `labels/` (6-decimal normalized `[0.0, 1.0]` `.txt`, including empty `.txt` for 0-object frames), and root `data.yaml` (`nc: 3`, `names: ['ball', 'goalkeeper', 'player']`).
-
-## Keyboard Shortcuts
-
-| Key | Action |
-| :--- | :--- |
-| `1` / `2` / `3` | Assign class (`ball`, `goalkeeper`, `player`) to selected box, or set active draw class |
-| `W` / `V` / `P` | Draw Box / Select & Edit / Pan (Hand) tool |
-| `Enter` / `Esc` | Confirm selected box & deselect / Cancel active action |
-| `Delete` / `Backspace` | Delete selected box |
-| `Ctrl + Z` | Undo last box action on current frame |
-| `Ctrl + S` | Save all progress (`.futsal_workspace.json` + YOLO `.txt` labels) |
-| `A` / `D` or `←` / `→` | Previous / Next frame |
-| `R` | Mark frame as **Reviewed** and jump to next unreviewed frame |
-| `F` / `0` | Reset zoom & pan to fit frame |
-| `L` / `H` / `T` | Toggle All Labels / Spotlight Focus / Dark-Light Mode |
-
-## Download / Build
-
-### Pre-built Windows Binary
-Download `futsal-annotator.exe` from the [Releases](../../releases) page and run it directly — no installation or runtime required.
-
-### Build from Source (Rust)
-```powershell
-cargo build --release
-# Output: target\release\futsal-annotator.exe
-```
+## Highlights
+- **Dynamic Class Manager:** Add, rename, delete, recolor, reorder, or change/swap class IDs (automatically updates all boxes across all loaded frames).
+- **Auto Shortcuts & Quick Search (`>9` classes):** Automatically binds `1`–`9` to the top 9 classes, plus instant class search (`/` -> type -> `Enter`) for large schemas like `COCO-80`.
+- **1-Click Built-in & Custom Presets:** Switch instantly between **Futsal (3)**, **Football 7v7 (4)**, **Traffic (8)**, **COCO-80 (80)**, or save your own custom presets.
+- **High-Speed Video Frame Labeling:**
+  - **Undo & Redo:** `Ctrl + Z` and `Ctrl + Y` / `Ctrl + Shift + Z`
+  - **Copy & Paste Boxes:** `Ctrl + C` (selected box, or entire frame if none selected) and `Ctrl + V` (pastes at exact coordinates on next frames)
+  - **Copy from Previous Frame:** 1-click **`Copy Prev [B]`** button or press `B`
+  - **Raw Image Peek:** Hold **`Tab`** (or toggle the Eye button on the right tool rail) to hide all boxes temporarily and inspect the raw frame for missed small objects
+  - **Quick Confirm:** Press **`Enter`** (or click **`OK [Enter]`** on the floating mini-bar) to confirm & deselect after drawing or resizing
+- **OS-Level Persistent Settings:** Global settings (`dark_mode`, `touchpad_pan`, `Recent Projects`, `Custom Presets`) are stored in the OS config folder (`%APPDATA%\label-rs\config.json` on Windows, `~/.config/label-rs/config.json` on Linux, `~/Library/Application Support/label-rs/config.json` on macOS).
+- **Crash-Safe Dual Auto-Save (`Ctrl + S`):** Atomically saves project workspace state (`.label_rs_workspace.json`) alongside live YOLO `.txt` label files under `labels/`.
