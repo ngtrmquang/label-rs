@@ -18,7 +18,7 @@ Label, inspect, and review image datasets and consecutive video frames with full
 
 Web-based annotation tools lag on 1080p/4K frames and require constant uploading, while older desktop tools feel clunky and slow. **label-rs** brings a modern, Roboflow-inspired studio straight to your Windows desktop with native GPU performance.
 
-- **Single lightweight executable** — built with pure Rust (`egui` / `eframe`), ~4.7 MB binary on Windows, no Electron, no Python runtime, no WebView bloat
+- **Single lightweight executable** — built with pure Rust (`egui` / `eframe` + `tract-onnx`), ~17.9 MB standalone binary on Windows with built-in YOLO ONNX inference, no Electron, no Python runtime, no external `.dll` bloat
 - **Instant 1080p / 4K frame switching** — multi-threaded background neighbor prefetching with a 512 MB LRU GPU texture cache so navigating frames feels instantaneous
 - **Built for real datasets** — supports any custom YOLO class schema with 1-click presets, live auto-save, and direct Roboflow / Ultralytics export
 - **Laptop & desktop friendly** — full touchpad 2-finger pan, pinch-to-zoom, interactive zoom scrollbars, and 1-finger Hand tool
@@ -30,7 +30,7 @@ Web-based annotation tools lag on 1080p/4K frames and require constant uploading
 - **Full CRUD Class Editor** — add, rename, delete, recolor (live RGB color picker), reorder (`Up` / `Dn`), or change/swap class IDs directly inside the app
 - **Automatic Dataset Synchronization** — changing, swapping, or compacting (`0..N-1`) class IDs automatically updates all bounding boxes across every loaded frame
 - **Auto Shortcuts (`1`–`9`) & Quick Search (`/`)** — first 9 classes bind automatically to keys `1`–`9`, with an instant quick-find box (`/` → type → `Enter`) for large schemas with >9 classes (such as `COCO-80`)
-- **1-Click Built-in & Custom Presets** — switch instantly between **Futsal (3)**, **Football 7v7 / 11v11 (4)**, **Traffic / Street (8)**, **COCO-80 (80)**, or save your own reusable presets
+- **1-Click Built-in & Custom Presets** — switch instantly between **Futsal (4 classes: `ball`, `goalkeeper`, `player`, `referee` — default)**, **Football 7v7 / 11v11 (4)**, **Traffic / Street (8)**, **COCO-80 (80)**, or save your own reusable presets
 - **Auto `data.yaml` Detection** — automatically loads class names from an existing `data.yaml` when opening a dataset folder, and preserves any unknown class IDs found in `.txt` files
 
 ### Fast Labeling & Video Frame Workflow
@@ -42,6 +42,12 @@ Web-based annotation tools lag on 1080p/4K frames and require constant uploading
 - **Copy / Paste & Video Propagation** — copy a selected box or an entire frame (`Ctrl + C` / `Ctrl + V`), or click **Copy Prev [B]** to copy all boxes from the previous frame in one click
 - **Raw Image Peek (`Hold Tab`)** — hold `Tab` (or toggle the Eye icon) to temporarily hide all boxes and inspect the raw frame for missed objects
 - **Spotlight Focus (`H`) & Clean Labels (`L`)** — dims the area around the active box so small targets stand out clearly, with dashed full-canvas draw crosshairs
+
+### Built-in YOLO `Auto Label` & Custom Hotkeys
+
+- **Pure-Rust YOLO ONNX Auto-Labeling (`Auto Label` / `Q`)** — runs locally via `tract-onnx` **only when you click `Auto Label` or press its shortcut** (never auto-runs on open). Supports YOLOv8 / YOLOv10 / YOLOv11 `.onnx` models on the current frame, empty frames, or all frames with live progress and **Cancel**
+- **Person & Ball Mode** — on standard COCO-80 `.onnx` models, automatically draws boxes for people (`player`) and balls (`ball`) with separate `Person Conf` and `Ball Conf` thresholds, plus **Merge** (keep manual boxes) or **Replace**
+- **Customizable Keyboard Shortcuts (`Hotkeys`)** — rebind any of the 21 tool, navigation, and `Ctrl+` shortcuts directly in the in-app **Hotkeys** window (auto-swaps duplicates and persists to `%APPDATA%\label-rs\config.json`)
 
 ### Persistence & Roboflow Export
 
@@ -70,6 +76,7 @@ Web-based annotation tools lag on 1080p/4K frames and require constant uploading
 | `1` – `9` | Assign class to selected box, or set active drawing class |
 | `/` | Quick-search classes (ideal for >9 classes like COCO-80) |
 | `W` / `V` / `P` | Draw Box / Select & Edit / Pan (Hand) tool |
+| `Q` | Run YOLO `Auto Label` on the current frame (manual trigger) |
 | `Enter` / `Esc` | Confirm selected box & deselect / Cancel active action |
 | `Delete` / `Backspace` | Delete selected bounding box |
 | `Ctrl + Z` | Undo last box action on current frame |
@@ -124,6 +131,7 @@ Because `label-rs` is an unsigned open-source binary, Windows Defender SmartScre
 | Language | [Rust](https://www.rust-lang.org/) (Edition 2021) |
 | GUI Framework | [egui / eframe](https://github.com/emilk/egui) (`glow`) |
 | Image Decoding | [image](https://github.com/image-rs/image) (`zune-jpeg`, `png`) |
+| YOLO ONNX Inference | [tract-onnx](https://github.com/sonos/tract) (100% pure Rust) |
 | Native Dialogs | [rfd](https://github.com/PolyMeilex/rfd) |
 | Serialization | [serde](https://serde.rs/) + [serde_json](https://github.com/serde-rs/json) |
 | Windows Icon Resource | `build.rs` + `windres` (`.ico`) & `eframe` embedded PNG |
@@ -156,7 +164,7 @@ The compiled executable will be located at `target\release\label-rs.exe`.
 
 ## Roadmap (In Progress)
 
-- [ ] **YOLO Auto-Labeling** — pre-label the current frame or batch-label an entire dataset using local YOLOv8 / YOLOv11 (`.pt` / `.onnx`) models with automatic class mapping and confidence thresholds
+- [x] **YOLO Auto-Labeling** — pure-Rust YOLOv8 / YOLOv10 / YOLOv11 (`.onnx`) inference with manual trigger (`Auto Label`), Person & Ball mode, and separate confidence thresholds
 - [ ] **macOS & Linux Support** — native builds and pre-built release binaries for macOS and Linux
 
 ## Contributing
