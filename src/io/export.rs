@@ -20,8 +20,6 @@ pub struct ExportSummary {
     pub skipped_corrupt_boxes: usize,
 }
 
-/// Exports the dataset with the active dynamic `classes` into a Roboflow-ready folder structure:
-/// `images/`, `labels/`, and root `data.yaml`.
 pub fn export_for_roboflow(
     entries: &[ImageEntry],
     classes: &[ClassDef],

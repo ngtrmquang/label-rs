@@ -5,13 +5,9 @@ use std::path::{Path, PathBuf};
 use crate::model::{BBox, ClassDef, MIN_NORM_SPAN};
 use crate::presets::palette_color;
 
-/// Locates a matching `<stem>.txt` YOLO annotation file for `image_path` across standard layouts:
-/// 1. Same directory (`dir/frame_01.jpg` -> `dir/frame_01.txt`)
-/// 2. Sibling `labels/` directory (`.../images/sub/frame_01.jpg` or `.../frames/...` -> `.../labels/sub/frame_01.txt`)
-/// 3. Nested `labels/` subdirectory (`dir/frame_01.jpg` -> `dir/labels/frame_01.txt`)
 pub fn find_matching_label_path(image_path: &Path) -> Option<PathBuf> {
     let stem = image_path.file_stem()?.to_str()?;
-    // Never treat YOLO `classes.txt` as an image annotation if an image happens to be named `classes.jpg`
+
     if stem.eq_ignore_ascii_case("classes") {
         return None;
     }
@@ -51,7 +47,6 @@ pub fn find_matching_label_path(image_path: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Parses a normalized YOLO `.txt` label file with arbitrary dynamic `u32` class IDs.
 pub fn parse_yolo_label_file(label_path: &Path) -> Result<(Vec<BBox>, usize), String> {
     if !label_path.exists() {
         return Ok((Vec::new(), 0));
@@ -112,9 +107,6 @@ pub fn parse_yolo_label_str(content: &str) -> (Vec<BBox>, usize) {
     (boxes, skipped)
 }
 
-/// Formats bounding boxes strictly into Roboflow-compatible normalized YOLO format:
-/// `<class_id> <x_center> <y_center> <width> <height>` (clamped to `[0.0, 1.0]`, 6 decimal places).
-/// When `valid_ids` is `Some`, filters out boxes referencing deleted class IDs.
 pub fn format_yolo_labels(boxes: &[BBox], valid_ids: Option<&HashSet<u32>>) -> (String, usize) {
     let mut out = String::new();
     let mut skipped = 0usize;
@@ -156,7 +148,6 @@ pub fn format_yolo_labels(boxes: &[BBox], valid_ids: Option<&HashSet<u32>>) -> (
     (out, skipped)
 }
 
-/// Generates a Roboflow & Ultralytics YOLOv8/YOLOv11 compatible `data.yaml` from dynamic `classes`.
 pub fn generate_roboflow_data_yaml(classes: &[ClassDef]) -> String {
     if classes.is_empty() {
         return "train: ./images\nval: ./images\n\nnc: 1\nnames: ['object']\n".to_string();
@@ -187,7 +178,6 @@ pub fn generate_roboflow_data_yaml(classes: &[ClassDef]) -> String {
     )
 }
 
-/// Searches `dir` and up to two parent directories for an existing `data.yaml` (or `classes.txt`).
 pub fn find_nearby_data_yaml(dir: &Path) -> Option<PathBuf> {
     let mut cursor = Some(dir);
     for _ in 0..3 {
@@ -203,7 +193,6 @@ pub fn find_nearby_data_yaml(dir: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Parses class definitions directly from an existing YOLO `data.yaml` file.
 pub fn load_classes_from_data_yaml(path: &Path) -> Result<Vec<ClassDef>, String> {
     let content = fs::read_to_string(path)
         .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;

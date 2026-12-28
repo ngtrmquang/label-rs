@@ -11,7 +11,7 @@ use egui::{
     TextureFilter, TextureHandle, TextureOptions, TextureWrapMode, Ui, Vec2,
 };
 
-use crate::config::AppConfig;
+use crate::config::{AppConfig, BindableKey, HotkeyBindings, BINDABLE_KEY_TABLE};
 use crate::io::export::{export_for_roboflow, ExportOptions, ExportSummary};
 use crate::io::yolo::load_classes_from_data_yaml;
 use crate::io::{load_dataset_from_paths, save_workspace_progress, WORKSPACE_SAVE_FILENAME};
@@ -20,15 +20,14 @@ use crate::model::{
     ClassDef, ClassPreset, ExportFilter, ImageEntry, ResizeHandle, ReviewStatus, SidebarFilter,
 };
 use crate::presets::{builtin_presets, futsal_preset, palette_color};
+use crate::yolo_infer::{
+    bbox_iou_norm, AutoLabelEvent, AutoLabelJob, AutoLabelWorker, FrameJobItem,
+};
 
 const TEXTURE_CACHE_MAX_BYTES: usize = 512 * 1024 * 1024;
 const HANDLE_HIT_RADIUS: f32 = 8.0;
 const MIN_DRAW_SCREEN_PX: f32 = 4.0;
 const SCROLLBAR_THICKNESS: f32 = 14.0;
-
-// ----------------------------------------------------------------------------
-// Light & Dark Studio Theme Palettes
-// ----------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
 struct ThemePalette {
@@ -124,9 +123,30 @@ enum ActiveTool {
     Pan,
 }
 
-// ----------------------------------------------------------------------------
-// Background Multi-Threaded Image Decoder + Byte-Bounded LRU Texture Cache
-// ----------------------------------------------------------------------------
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HotkeySlot {
+    DrawTool,
+    SelectTool,
+    PanTool,
+    AutoLabelFrame,
+    ConfirmBox,
+    DeleteBox,
+    PrevFrame,
+    NextFrame,
+    ReviewAndNext,
+    CopyPrevFrame,
+    PeekRawHold,
+    FitView,
+    SearchClass,
+    ToggleLabels,
+    ToggleSpotlight,
+    ToggleTheme,
+    CtrlSave,
+    CtrlUndo,
+    CtrlRedo,
+    CtrlCopy,
+    CtrlPaste,
+}
 
 struct DecodedImage {
     path: PathBuf,
@@ -350,10 +370,6 @@ impl TextureCache {
     }
 }
 
-// ----------------------------------------------------------------------------
-// Canvas Interaction State
-// ----------------------------------------------------------------------------
-
 #[derive(Debug, Clone)]
 enum CanvasInteraction {
     None,
@@ -393,22 +409,16 @@ struct StatusBanner {
     text: String,
 }
 
-// ----------------------------------------------------------------------------
-// Main `label-rs` Studio Application
-// ----------------------------------------------------------------------------
-
 pub struct LabelRsApp {
-    // OS-level persistent configuration (`dark_mode`, `touchpad_pan`, `recent_projects`, `custom_presets`)
+
     config: AppConfig,
     applied_dark_mode: Option<bool>,
 
-    // Active dataset & dynamic class schema
     dataset_root: Option<PathBuf>,
     entries: Vec<ImageEntry>,
     current_idx: Option<usize>,
     classes: Vec<ClassDef>,
 
-    // Annotation & editing state
     active_class_id: u32,
     active_tool: ActiveTool,
     selected_box: Option<usize>,
@@ -416,16 +426,13 @@ pub struct LabelRsApp {
     interaction: CanvasInteraction,
     clipboard: BoxClipboard,
 
-    // Peek / Hide-all-boxes state (`Hold Tab` OR persistent toggle button)
     tab_peek_active: bool,
     hide_all_boxes_toggle: bool,
 
-    // Canvas view transform
     zoom: f32,
     pan: Vec2,
     lock_zoom: bool,
 
-    // Left sidebar state & quick class search (`>9 classes`)
     annotation_tab: AnnotationTab,
     class_search_query: String,
     focus_class_search_next_frame: bool,
@@ -433,23 +440,27 @@ pub struct LabelRsApp {
     frame_search_query: String,
     scroll_to_current: bool,
 
-    // Dynamic Class Manager modal state
     show_class_manager: bool,
     new_class_name: String,
     new_class_color: [u8; 3],
     new_preset_name: String,
     builtin_presets: Vec<ClassPreset>,
 
-    // Export modal
     show_export_modal: bool,
     export_filter: ExportFilter,
     last_export_summary: Option<ExportSummary>,
 
-    // Save & status feedback
+    show_auto_label_modal: bool,
+    yolo_worker: AutoLabelWorker,
+    yolo_progress_text: Option<String>,
+    yolo_progress_ratio: Option<f32>,
+
+    show_hotkeys_modal: bool,
+    rebinding_slot: Option<HotkeySlot>,
+
     auto_save_status: String,
     banner: Option<StatusBanner>,
 
-    // Background image decoding & texture cache
     loader: AsyncImageLoader,
     textures: TextureCache,
 }
@@ -495,6 +506,12 @@ impl LabelRsApp {
             show_export_modal: false,
             export_filter: ExportFilter::AllImages,
             last_export_summary: None,
+            show_auto_label_modal: false,
+            yolo_worker: AutoLabelWorker::new(cc.egui_ctx.clone()),
+            yolo_progress_text: None,
+            yolo_progress_ratio: None,
+            show_hotkeys_modal: false,
+            rebinding_slot: None,
             auto_save_status: "Ready".to_string(),
             banner: None,
             loader: AsyncImageLoader::new(cc.egui_ctx.clone()),
@@ -515,7 +532,10 @@ impl LabelRsApp {
 
     #[inline]
     fn any_modal_open(&self) -> bool {
-        self.show_export_modal || self.show_class_manager
+        self.show_export_modal
+            || self.show_class_manager
+            || self.show_auto_label_modal
+            || self.show_hotkeys_modal
     }
 
     #[inline]
@@ -569,10 +589,6 @@ impl LabelRsApp {
             }
         }
     }
-
-    // ------------------------------------------------------------------------
-    // Preset & Dynamic Class Operations
-    // ------------------------------------------------------------------------
 
     fn apply_preset(&mut self, preset: &ClassPreset) {
         self.classes = preset.classes.clone();
@@ -670,10 +686,6 @@ impl LabelRsApp {
             ),
         );
     }
-
-    // ------------------------------------------------------------------------
-    // Dataset Import & Crash-Safe Dual Persistence
-    // ------------------------------------------------------------------------
 
     fn dataset_group_name(&self) -> String {
         self.dataset_root
@@ -869,10 +881,6 @@ impl LabelRsApp {
         }
     }
 
-    // ------------------------------------------------------------------------
-    // Fast Video Labeling Actions: Undo/Redo, Copy/Paste, Copy Previous Frame
-    // ------------------------------------------------------------------------
-
     fn undo_current_image(&mut self) {
         let Some(cur_idx) = self.current_idx else {
             return;
@@ -913,7 +921,6 @@ impl LabelRsApp {
         }
     }
 
-    /// `Ctrl+C`: copies selected box if one is selected; otherwise copies ALL boxes of the current frame.
     fn copy_boxes_to_clipboard(&mut self, force_all: bool) {
         let Some(cur_idx) = self.current_idx else {
             return;
@@ -954,7 +961,6 @@ impl LabelRsApp {
         );
     }
 
-    /// `Ctrl+V`: pastes clipboard box(es) into the active frame (exact coords on different frame; slight nudge on same frame).
     fn paste_boxes_from_clipboard(&mut self) {
         let Some(cur_idx) = self.current_idx else {
             return;
@@ -992,7 +998,7 @@ impl LabelRsApp {
         } else {
             self.selected_box = None;
         }
-        // Update source_frame_idx so pressing Ctrl+V again on the same frame nudges step-by-step
+
         self.clipboard.source_frame_idx = Some(cur_idx);
         self.trigger_auto_save();
         self.set_banner(
@@ -1001,7 +1007,6 @@ impl LabelRsApp {
         );
     }
 
-    /// Copies all bounding boxes from the previous frame (`cur_idx - 1`) into `cur_idx`.
     fn copy_boxes_from_previous_frame(&mut self) {
         let Some(cur_idx) = self.current_idx else {
             return;
@@ -1124,10 +1129,6 @@ impl LabelRsApp {
             text: text.into(),
         });
     }
-
-    // ------------------------------------------------------------------------
-    // Frame Navigation & Background Prefetch
-    // ------------------------------------------------------------------------
 
     fn select_image_index(&mut self, idx: usize) {
         if idx >= self.entries.len() {
@@ -1260,10 +1261,6 @@ impl LabelRsApp {
         self.trigger_auto_save();
     }
 
-    // ------------------------------------------------------------------------
-    // Box Actions & Keyboard Shortcuts
-    // ------------------------------------------------------------------------
-
     fn assign_or_select_class(&mut self, class_id: u32) {
         if let Some(cls) = self.classes.iter_mut().find(|c| c.id == class_id) {
             cls.visible = true;
@@ -1332,9 +1329,36 @@ impl LabelRsApp {
     fn handle_keyboard_shortcuts(&mut self, ctx: &Context) {
         if self.any_modal_open() {
             self.tab_peek_active = false;
+
+            if let Some(slot) = self.rebinding_slot {
+                let mut cancel_rebind = false;
+                let mut captured: Option<BindableKey> = None;
+                ctx.input(|i| {
+                    if i.key_pressed(Key::Escape) {
+                        cancel_rebind = true;
+                        return;
+                    }
+                    for &(k, _, _) in BINDABLE_KEY_TABLE {
+                        if i.key_pressed(k) {
+                            captured = BindableKey::from_egui_key(k);
+                            break;
+                        }
+                    }
+                });
+                if cancel_rebind {
+                    self.rebinding_slot = None;
+                } else if let Some(new_key) = captured {
+                    self.apply_hotkey_rebind(slot, new_key);
+                    self.rebinding_slot = None;
+                }
+                return;
+            }
+
             if ctx.input(|i| i.key_pressed(Key::Escape)) {
                 self.show_export_modal = false;
                 self.show_class_manager = false;
+                self.show_auto_label_modal = false;
+                self.show_hotkeys_modal = false;
             }
             return;
         }
@@ -1347,24 +1371,25 @@ impl LabelRsApp {
             return;
         }
 
-        // Hold `Tab` to temporarily hide ALL boxes & inspect raw image!
-        // Strip Tab events from egui's raw focus cycler while on canvas so holding Tab doesn't jump into search inputs.
-        let tab_down = ctx.input_mut(|i| {
-            let down = i.key_down(Key::Tab);
-            if down {
+        let hk = self.config.hotkeys.clone();
+        let peek_key = hk.peek_raw_hold.0;
+        let peek_down = ctx.input_mut(|i| {
+            let down = i.key_down(peek_key);
+            if down && peek_key == Key::Tab {
                 i.events
                     .retain(|ev| !matches!(ev, Event::Key { key: Key::Tab, .. }));
             }
             down
         });
-        self.tab_peek_active = tab_down;
+        self.tab_peek_active = peek_down;
 
-        let mut shortcut_slot: Option<usize> = None; // 0..9 for keys 1..9
+        let mut shortcut_slot: Option<usize> = None;
         let mut prev_img = false;
         let mut next_img = false;
         let mut toggle_draw = false;
         let mut select_tool = false;
         let mut pan_tool = false;
+        let mut trigger_auto_label = false;
         let mut delete_box = false;
         let mut undo = false;
         let mut redo = false;
@@ -1386,46 +1411,45 @@ impl LabelRsApp {
             let cmd = i.modifiers.command || i.modifiers.ctrl;
             let shift = i.modifiers.shift;
 
-            if cmd && shift && i.key_pressed(Key::Z) {
+            if cmd && shift && i.key_pressed(hk.ctrl_undo.0) {
                 redo = true;
                 return;
             }
-            if cmd && i.key_pressed(Key::Y) {
+            if cmd && i.key_pressed(hk.ctrl_redo.0) {
                 redo = true;
                 return;
             }
-            if cmd && i.key_pressed(Key::Z) {
+            if cmd && i.key_pressed(hk.ctrl_undo.0) {
                 undo = true;
                 return;
             }
-            if cmd && i.key_pressed(Key::S) {
+            if cmd && i.key_pressed(hk.ctrl_save.0) {
                 save_explicit = true;
                 return;
             }
-            if cmd && shift && i.key_pressed(Key::C) {
+            if cmd && shift && i.key_pressed(hk.ctrl_copy.0) {
                 copy_all_cmd = true;
                 return;
             }
-            if cmd && i.key_pressed(Key::C) {
+            if cmd && i.key_pressed(hk.ctrl_copy.0) {
                 copy_cmd = true;
                 return;
             }
-            if cmd && i.key_pressed(Key::V) {
+            if cmd && i.key_pressed(hk.ctrl_paste.0) {
                 paste_cmd = true;
                 return;
             }
 
-            // `egui` also emits Event::Copy / Event::Paste on Windows when pressing Ctrl+C / Ctrl+V!
             for ev in &i.events {
                 match ev {
-                    Event::Copy => {
+                    Event::Copy if hk.ctrl_copy.0 == Key::C => {
                         if shift {
                             copy_all_cmd = true;
                         } else {
                             copy_cmd = true;
                         }
                     }
-                    Event::Paste(_) => {
+                    Event::Paste(_) if hk.ctrl_paste.0 == Key::V => {
                         paste_cmd = true;
                     }
                     _ => {}
@@ -1451,46 +1475,49 @@ impl LabelRsApp {
                     }
                 }
 
-                if i.key_pressed(Key::A) || i.key_pressed(Key::ArrowLeft) {
+                if i.key_pressed(hk.prev_frame.0) || i.key_pressed(Key::ArrowLeft) {
                     prev_img = true;
                 }
-                if i.key_pressed(Key::D) || i.key_pressed(Key::ArrowRight) {
+                if i.key_pressed(hk.next_frame.0) || i.key_pressed(Key::ArrowRight) {
                     next_img = true;
                 }
-                if i.key_pressed(Key::W) {
+                if i.key_pressed(hk.draw_tool.0) {
                     toggle_draw = true;
                 }
-                if i.key_pressed(Key::V) {
+                if i.key_pressed(hk.select_tool.0) {
                     select_tool = true;
                 }
-                if i.key_pressed(Key::P) {
+                if i.key_pressed(hk.pan_tool.0) {
                     pan_tool = true;
                 }
-                if i.key_pressed(Key::B) {
+                if i.key_pressed(hk.auto_label_frame.0) {
+                    trigger_auto_label = true;
+                }
+                if i.key_pressed(hk.copy_prev_frame.0) {
                     copy_prev_frame = true;
                 }
-                if i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace) {
+                if i.key_pressed(hk.delete_box.0) || i.key_pressed(Key::Backspace) {
                     delete_box = true;
                 }
-                if i.key_pressed(Key::R) {
+                if i.key_pressed(hk.review_and_next.0) {
                     mark_reviewed = true;
                 }
-                if i.key_pressed(Key::F) || i.key_pressed(Key::Num0) {
+                if i.key_pressed(hk.fit_view.0) || i.key_pressed(Key::Num0) {
                     reset_view = true;
                 }
-                if i.key_pressed(Key::L) {
+                if i.key_pressed(hk.toggle_labels.0) {
                     toggle_labels = true;
                 }
-                if i.key_pressed(Key::H) {
+                if i.key_pressed(hk.toggle_spotlight.0) {
                     toggle_focus = true;
                 }
-                if i.key_pressed(Key::T) {
+                if i.key_pressed(hk.toggle_theme.0) {
                     toggle_theme = true;
                 }
-                if i.key_pressed(Key::Slash) {
+                if i.key_pressed(hk.search_class.0) {
                     focus_class_search = true;
                 }
-                if i.key_pressed(Key::Enter) {
+                if i.key_pressed(hk.confirm_box.0) {
                     confirm_enter = true;
                 }
                 if i.key_pressed(Key::Escape) {
@@ -1498,6 +1525,10 @@ impl LabelRsApp {
                 }
             }
         });
+
+        if trigger_auto_label {
+            self.run_or_open_auto_label_for_current_frame();
+        }
 
         if save_explicit {
             self.save_now(true, true);
@@ -1631,10 +1662,6 @@ impl LabelRsApp {
         }
     }
 
-    // ------------------------------------------------------------------------
-    // 1. Top Header Bar
-    // ------------------------------------------------------------------------
-
     fn render_top_header(&mut self, ctx: &Context) {
         let t = self.theme();
 
@@ -1676,7 +1703,6 @@ impl LabelRsApp {
                         self.open_folder_dialog();
                     }
 
-                    // Recent Projects & Open Images dropdown menu (from OS AppConfig!)
                     let mut open_recent_path: Option<PathBuf> = None;
                     let mut open_images_clicked = false;
                     ui.menu_button(
@@ -1737,7 +1763,6 @@ impl LabelRsApp {
                     ui.separator();
                     ui.add_space(6.0);
 
-                    // Frame stepper + Copy Prev Frame [B] + Review [R]
                     let has_imgs = !self.entries.is_empty();
                     if ui
                         .add_enabled(
@@ -1788,7 +1813,6 @@ impl LabelRsApp {
                         self.step_image(1);
                     }
 
-                    // 1-Click "Copy Boxes from Previous Frame" [B]
                     let can_copy_prev = self
                         .current_idx
                         .map(|idx| idx > 0 && !self.entries[idx - 1].boxes.is_empty())
@@ -1851,7 +1875,6 @@ impl LabelRsApp {
                         }
                     }
 
-                    // Right side: Export + Theme + Save [Ctrl+S]
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let export_btn = egui::Button::new(
                             RichText::new("Export YOLO")
@@ -1886,13 +1909,59 @@ impl LabelRsApp {
                                 .fill(t.bg_pill)
                                 .stroke(Stroke::new(1.0_f32, t.border))
                                 .rounding(Rounding::same(6.0))
-                                .min_size(Vec2::new(46.0, 30.0)),
+                                .min_size(Vec2::new(44.0, 30.0)),
                             )
-                            .on_hover_text("Toggle Dark / Light Mode [T] (saved to OS config)")
+                            .on_hover_text(format!(
+                                "Toggle Dark / Light Mode [{}]",
+                                self.config.hotkeys.toggle_theme.label()
+                            ))
                             .clicked()
                         {
                             self.config.dark_mode = !self.config.dark_mode;
                             let _ = self.config.save();
+                        }
+
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Hotkeys").size(11.8).color(t.text_primary),
+                                )
+                                .fill(t.bg_pill)
+                                .stroke(Stroke::new(1.0_f32, t.border))
+                                .rounding(Rounding::same(6.0))
+                                .min_size(Vec2::new(62.0, 30.0)),
+                            )
+                            .on_hover_text("Customize all keyboard shortcuts")
+                            .clicked()
+                        {
+                            self.show_hotkeys_modal = !self.show_hotkeys_modal;
+                            self.rebinding_slot = None;
+                        }
+
+                        let auto_btn_txt = if self.yolo_worker.is_busy() {
+                            "Auto Label..."
+                        } else {
+                            "Auto Label"
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(auto_btn_txt)
+                                        .strong()
+                                        .size(11.8)
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(t.purple)
+                                .rounding(Rounding::same(6.0))
+                                .min_size(Vec2::new(96.0, 30.0)),
+                            )
+                            .on_hover_text(format!(
+                                "Open YOLO Auto Label dialog (or press [{}] to detect current frame)",
+                                self.config.hotkeys.auto_label_frame.label()
+                            ))
+                            .clicked()
+                        {
+                            self.show_auto_label_modal = !self.show_auto_label_modal;
                         }
 
                         if ui
@@ -1907,7 +1976,7 @@ impl LabelRsApp {
                                 .fill(t.green_bg)
                                 .stroke(Stroke::new(1.0_f32, t.green_fg))
                                 .rounding(Rounding::same(6.0))
-                                .min_size(Vec2::new(92.0, 30.0)),
+                                .min_size(Vec2::new(96.0, 30.0)),
                             )
                             .clicked()
                         {
@@ -1923,10 +1992,6 @@ impl LabelRsApp {
                 });
             });
     }
-
-    // ------------------------------------------------------------------------
-    // 2. Bottom Shortcut / Toast Bar
-    // ------------------------------------------------------------------------
 
     fn render_bottom_bar(&mut self, ctx: &Context) {
         let t = self.theme();
@@ -1954,21 +2019,26 @@ impl LabelRsApp {
                             }
                         });
                     } else {
-                        ui.label(
-                            RichText::new(
-                                "1-9: Class   /: Search Class   W: Draw   Enter: Confirm   B: Copy Prev Frame   Ctrl+C/V: Copy/Paste   Ctrl+Z/Y: Undo/Redo   Hold Tab: Peek Raw Image   R: Review & Next",
-                            )
-                            .size(11.2)
-                            .color(t.text_muted),
+                        let hk = &self.config.hotkeys;
+                        let summary = format!(
+                            "1-9: Class   {}: Search   {}: Draw   {}: Auto Label   {}: Confirm   {}: Copy Prev   Ctrl+{}/{}: Copy/Paste   Ctrl+{}/{}: Undo/Redo   Hold {}: Peek   {}: Review & Next",
+                            hk.search_class.label(),
+                            hk.draw_tool.label(),
+                            hk.auto_label_frame.label(),
+                            hk.confirm_box.label(),
+                            hk.copy_prev_frame.label(),
+                            hk.ctrl_copy.label(),
+                            hk.ctrl_paste.label(),
+                            hk.ctrl_undo.label(),
+                            hk.ctrl_redo.label(),
+                            hk.peek_raw_hold.label(),
+                            hk.review_and_next.label(),
                         );
+                        ui.label(RichText::new(summary).size(11.2).color(t.text_muted));
                     }
                 });
             });
     }
-
-    // ------------------------------------------------------------------------
-    // 3. Left Sidebar — Dynamic `Classes` | `Layers` + `Frames`
-    // ------------------------------------------------------------------------
 
     fn render_left_sidebar(&mut self, ctx: &Context) {
         let t = self.theme();
@@ -2062,7 +2132,6 @@ impl LabelRsApp {
                     self.show_class_manager = true;
                 }
 
-                // 1-Click Preset Menu right in sidebar header!
                 let mut chosen_preset: Option<ClassPreset> = None;
                 ui.menu_button(
                     RichText::new("Presets").size(11.2).color(t.text_primary),
@@ -2113,7 +2182,6 @@ impl LabelRsApp {
         );
         ui.add_space(6.0);
 
-        // Underline Tabs: `Classes (N)` | `Layers (M)`
         let tab_bar_w = ui.available_width();
         let half_w = tab_bar_w * 0.5;
         let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(tab_bar_w, 28.0), Sense::hover());
@@ -2191,7 +2259,6 @@ impl LabelRsApp {
             *counts.entry(b.class_id).or_insert(0) += 1;
         }
 
-        // Quick Search Box (always shown when >9 classes, or when user pressed `/` or typed a query)
         let show_search = self.classes.len() > 9
             || !self.class_search_query.is_empty()
             || self.focus_class_search_next_frame;
@@ -2300,7 +2367,6 @@ impl LabelRsApp {
                         },
                     );
 
-                    // Auto shortcut 1-9 for the first 9 classes!
                     if slot_idx < 9 {
                         painter.text(
                             Pos2::new(row_rect.right() - 62.0, row_rect.center().y),
@@ -2674,10 +2740,6 @@ impl LabelRsApp {
         }
     }
 
-    // ------------------------------------------------------------------------
-    // 4. Right Slim Vertical Tool Rail (with Undo, Redo, Copy, Paste, Peek)
-    // ------------------------------------------------------------------------
-
     fn render_right_tool_rail(&mut self, ctx: &Context) {
         let t = self.theme();
 
@@ -2792,7 +2854,6 @@ impl LabelRsApp {
                     ui.separator();
                     ui.add_space(6.0);
 
-                    // Peek / Hide All Boxes Toggle (also activated while holding `Tab`!)
                     if tool_rail_button(
                         ui,
                         &t,
@@ -2841,7 +2902,6 @@ impl LabelRsApp {
                     ui.separator();
                     ui.add_space(6.0);
 
-                    // Undo [Ctrl+Z] & Redo [Ctrl+Y / Ctrl+Shift+Z]
                     let (can_undo, can_redo) = self
                         .current_idx
                         .and_then(|i| self.entries.get(i))
@@ -2912,10 +2972,6 @@ impl LabelRsApp {
             });
     }
 
-    // ------------------------------------------------------------------------
-    // 5. Dynamic Class Manager Modal (Add / Rename / Delete / Color / ID / Presets)
-    // ------------------------------------------------------------------------
-
     fn render_class_manager_modal(&mut self, ctx: &Context) {
         if !self.show_class_manager {
             return;
@@ -2958,7 +3014,7 @@ impl LabelRsApp {
             )
             .open(&mut open)
             .show(ctx, |ui| {
-                // 1. 1-Click Presets Row
+
                 ui.label(
                     RichText::new("1-Click Class Presets")
                         .strong()
@@ -3030,7 +3086,6 @@ impl LabelRsApp {
                 ui.separator();
                 ui.add_space(8.0);
 
-                // 2. Add New Class Bar
                 ui.horizontal(|ui| {
                     ui.color_edit_button_srgb(&mut self.new_class_color);
                     let resp = ui.add(
@@ -3059,7 +3114,6 @@ impl LabelRsApp {
 
                 ui.add_space(8.0);
 
-                // 3. Editable Class List (Color, ID, Move Up/Down, Name, Delete)
                 let len = self.classes.len();
                 let ids_snapshot: Vec<u32> = self.classes.iter().map(|c| c.id).collect();
 
@@ -3090,7 +3144,6 @@ impl LabelRsApp {
                                     swap_id_req = Some((cur_id, edited_id));
                                 }
 
-                                // Move Up / Down buttons (swap IDs cleanly with neighbor)
                                 if ui
                                     .add_enabled(idx > 0, egui::Button::new("Up").small())
                                     .on_hover_text("Swap ID with class above")
@@ -3220,10 +3273,6 @@ impl LabelRsApp {
             self.trigger_auto_save();
         }
     }
-
-    // ------------------------------------------------------------------------
-    // 6. Center Canvas — Touchpad Pan/Pinch, Scrollbars, Hold-Tab Peek, Confirm Bar
-    // ------------------------------------------------------------------------
 
     fn render_center_canvas(&mut self, ctx: &Context) {
         let t = self.theme();
@@ -3457,7 +3506,7 @@ impl LabelRsApp {
                 }
 
                 if peeking_raw {
-                    // Subtle badge in top-left corner while holding Tab / peeking original image
+
                     let badge_txt = if self.tab_peek_active {
                         "RAW IMAGE PEEK (Release Tab to show boxes)"
                     } else {
@@ -3664,10 +3713,6 @@ impl LabelRsApp {
         consumed
     }
 
-    // ------------------------------------------------------------------------
-    // Floating Confirm [Enter] + Copy + Delete Mini-Bar on Selected Box
-    // ------------------------------------------------------------------------
-
     fn compute_floating_confirm_bar_rect(
         &self,
         cur_idx: usize,
@@ -3706,7 +3751,7 @@ impl LabelRsApp {
     fn floating_bar_subrects(&self, bar_rect: Rect) -> (Rect, Rect, Rect, Rect) {
         let y0 = bar_rect.top() + 4.0;
         let y1 = bar_rect.bottom() - 4.0;
-        // Class cycle button | Copy | OK [Enter] | Delete
+
         let class_btn = Rect::from_min_max(
             Pos2::new(bar_rect.left() + 4.0, y0),
             Pos2::new(bar_rect.left() + 104.0, y1),
@@ -3747,7 +3792,7 @@ impl LabelRsApp {
         if ctx.input(|i| i.pointer.button_pressed(PointerButton::Primary)) {
             let (class_btn, copy_btn, confirm_btn, del_btn) = self.floating_bar_subrects(bar_rect);
             if class_btn.contains(pos) {
-                // Cycle to the next class in `self.classes` (or focus quick search if >9 classes)
+
                 if let (Some(cur_idx), Some(sel_idx)) = (self.current_idx, self.selected_box) {
                     if let Some(cur_cid) = self
                         .entries
@@ -3813,7 +3858,6 @@ impl LabelRsApp {
 
         let (class_btn, copy_btn, confirm_btn, del_btn) = self.floating_bar_subrects(bar_rect);
 
-        // Class pill (click cycles class)
         let cls_col = self.class_color(bbox.class_id);
         let cls_fg = self.class_pill_text_color(bbox.class_id);
         painter.rect_filled(class_btn, Rounding::same(4.0), cls_col);
@@ -3871,10 +3915,6 @@ impl LabelRsApp {
             t.red_fg,
         );
     }
-
-    // ------------------------------------------------------------------------
-    // Bottom-Left Interactive HUD (Touchpad Mode Toggle + Fit + Resolution)
-    // ------------------------------------------------------------------------
 
     fn bottom_hud_rects(&self, canvas_rect: Rect) -> (Rect, Rect, Rect) {
         let bar = Rect::from_min_size(
@@ -3995,10 +4035,6 @@ impl LabelRsApp {
             t.text_primary,
         );
     }
-
-    // ------------------------------------------------------------------------
-    // Box Interactions & Canvas Painting
-    // ------------------------------------------------------------------------
 
     fn process_canvas_box_interactions(
         &mut self,
@@ -4448,10 +4484,6 @@ impl LabelRsApp {
         }
     }
 
-    // ------------------------------------------------------------------------
-    // 7. Welcome Screen with OS-Persisted Recent Projects & Quick Preset Picker
-    // ------------------------------------------------------------------------
-
     fn render_welcome_and_recent_projects(&mut self, ui: &mut Ui, canvas_rect: Rect) {
         let t = self.theme();
         let has_recents = !self.config.recent_projects.is_empty();
@@ -4611,10 +4643,6 @@ impl LabelRsApp {
             self.import_paths(&[p]);
         }
     }
-
-    // ------------------------------------------------------------------------
-    // 8. Roboflow Export Modal & Drop Overlay
-    // ------------------------------------------------------------------------
 
     fn render_export_modal(&mut self, ctx: &Context) {
         if !self.show_export_modal {
@@ -4798,6 +4826,728 @@ impl LabelRsApp {
             t.purple,
         );
     }
+
+    fn pick_onnx_model_dialog(&mut self) {
+        let mut dlg = rfd::FileDialog::new()
+            .set_title("Select YOLOv8 / YOLOv11 ONNX Model (.onnx)")
+            .add_filter("ONNX Model (.onnx)", &["onnx"]);
+        if let Some(existing) = &self.config.yolo.model_path {
+            if let Some(parent) = existing.parent() {
+                dlg = dlg.set_directory(parent);
+            }
+        } else if let Some(root) = &self.dataset_root {
+            dlg = dlg.set_directory(root);
+        }
+        if let Some(path) = dlg.pick_file() {
+            self.config.yolo.model_path = Some(path);
+            let _ = self.config.save();
+        }
+    }
+
+    fn run_or_open_auto_label_for_current_frame(&mut self) {
+        if self.entries.is_empty() {
+            self.set_banner(StatusBannerKind::Warning, "Open a dataset before running Auto Label.");
+            return;
+        }
+        let has_valid_model = self
+            .config
+            .yolo
+            .model_path
+            .as_ref()
+            .map(|p| p.is_file())
+            .unwrap_or(false);
+        if !has_valid_model {
+            self.show_auto_label_modal = true;
+            return;
+        }
+        if let Some(cur_idx) = self.current_idx {
+            self.dispatch_auto_label_for_indices(vec![cur_idx]);
+        }
+    }
+
+    fn dispatch_auto_label_for_indices(&mut self, indices: Vec<usize>) {
+        if self.yolo_worker.is_busy() {
+            self.set_banner(
+                StatusBannerKind::Warning,
+                "Auto Label is currently running. Click Cancel to stop it first.",
+            );
+            return;
+        }
+        let Some(model_path) = self.config.yolo.model_path.clone() else {
+            self.set_banner(
+                StatusBannerKind::Warning,
+                "Please select a YOLO .onnx model file first.",
+            );
+            return;
+        };
+        if !model_path.is_file() {
+            self.set_banner(
+                StatusBannerKind::Error,
+                format!("ONNX model not found: {}", model_path.display()),
+            );
+            return;
+        }
+        if indices.is_empty() {
+            self.set_banner(StatusBannerKind::Warning, "No matching frames to run Auto Label on.");
+            return;
+        }
+
+        let frames: Vec<FrameJobItem> = indices
+            .into_iter()
+            .filter_map(|idx| {
+                self.entries.get(idx).map(|e| FrameJobItem {
+                    entry_idx: idx,
+                    image_path: e.image_path.clone(),
+                })
+            })
+            .collect();
+
+        let total = frames.len();
+        let job = AutoLabelJob {
+            model_path,
+            settings: self.config.yolo.clone(),
+            project_classes: self.classes.clone(),
+            frames,
+        };
+
+        match self.yolo_worker.start_job(job) {
+            Ok(()) => {
+                self.yolo_progress_text = Some(format!("Starting YOLO on {total} frame(s)..."));
+                self.yolo_progress_ratio = Some(0.0);
+            }
+            Err(err) => self.set_banner(StatusBannerKind::Error, err),
+        }
+    }
+
+    fn poll_yolo_events(&mut self) {
+        let mut need_save = false;
+        while let Ok(ev) = self.yolo_worker.event_rx.try_recv() {
+            match ev {
+                AutoLabelEvent::Status(msg) => {
+                    self.yolo_progress_text = Some(msg);
+                }
+                AutoLabelEvent::FrameDetected {
+                    entry_idx,
+                    image_path,
+                    boxes,
+                    done_count,
+                    total_count,
+                } => {
+                    let ratio = if total_count > 0 {
+                        done_count as f32 / total_count as f32
+                    } else {
+                        1.0
+                    };
+                    self.yolo_progress_ratio = Some(ratio);
+                    self.yolo_progress_text =
+                        Some(format!("Detecting {done_count} / {total_count} frames..."));
+
+                    if let Some(entry) = self.entries.get_mut(entry_idx) {
+                        if entry.image_path == image_path {
+                            entry.push_undo_snapshot();
+                            if self.config.yolo.replace_existing {
+                                entry.boxes = boxes;
+                            } else {
+                                for nb in boxes {
+                                    let dup = entry
+                                        .boxes
+                                        .iter()
+                                        .any(|eb| bbox_iou_norm(eb, &nb) > 0.50);
+                                    if !dup {
+                                        entry.boxes.push(nb);
+                                    }
+                                }
+                            }
+                            let _ = crate::io::sync_single_entry_yolo_label(
+                                entry,
+                                self.dataset_root.as_deref(),
+                            );
+                            need_save = true;
+                        }
+                    }
+                }
+                AutoLabelEvent::Finished {
+                    processed_frames,
+                    total_boxes_added,
+                    cancelled,
+                } => {
+                    self.yolo_progress_text = None;
+                    self.yolo_progress_ratio = None;
+                    self.selected_box = None;
+                    need_save = true;
+                    let note = if cancelled {
+                        format!(
+                            "Auto Label cancelled after {processed_frames} frame(s) ({total_boxes_added} boxes detected)."
+                        )
+                    } else {
+                        format!(
+                            "Auto Label finished: detected {total_boxes_added} box(es) across {processed_frames} frame(s) [Ctrl+Z to undo]."
+                        )
+                    };
+                    self.set_banner(StatusBannerKind::Success, note);
+                }
+                AutoLabelEvent::Error(err) => {
+                    self.yolo_progress_text = None;
+                    self.yolo_progress_ratio = None;
+                    self.set_banner(StatusBannerKind::Error, err);
+                }
+            }
+        }
+
+        if need_save {
+            self.trigger_auto_save();
+        }
+    }
+
+    fn render_auto_label_modal(&mut self, ctx: &Context) {
+        if !self.show_auto_label_modal {
+            return;
+        }
+        let t = self.theme();
+        let screen = ctx.screen_rect();
+
+        egui::Area::new(Id::new("lrs_autolabel_backdrop"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .interactable(true)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter()
+                    .rect_filled(rect, Rounding::ZERO, Color32::from_black_alpha(115));
+            });
+
+        let mut open = self.show_auto_label_modal;
+        let mut browse_model = false;
+        let mut run_current = false;
+        let mut run_empty = false;
+        let mut run_all = false;
+        let mut cancel_job = false;
+        let mut settings_changed = false;
+
+        let is_busy = self.yolo_worker.is_busy();
+        let total_frames = self.entries.len();
+        let empty_frames = self.entries.iter().filter(|e| e.boxes.is_empty()).count();
+        let has_model = self
+            .config
+            .yolo
+            .model_path
+            .as_ref()
+            .map(|p| p.is_file())
+            .unwrap_or(false);
+        let auto_hk = self.config.hotkeys.auto_label_frame.label();
+
+        let win_resp = egui::Window::new("Auto Label — Pure-Rust YOLO (.onnx)")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .fixed_size(Vec2::new(470.0, 0.0))
+            .frame(
+                egui::Frame::window(&ctx.style())
+                    .fill(t.bg_panel)
+                    .rounding(Rounding::same(10.0))
+                    .stroke(Stroke::new(1.0_f32, t.border))
+                    .inner_margin(Margin::same(18.0)),
+            )
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new("YOLO ONNX Model (.onnx)")
+                        .strong()
+                        .size(13.0)
+                        .color(t.text_primary),
+                );
+                ui.add_space(4.0);
+
+                ui.horizontal(|ui| {
+                    let model_disp = self
+                        .config
+                        .yolo
+                        .model_path
+                        .as_ref()
+                        .map(|p| truncate_filename(&p.display().to_string(), 42))
+                        .unwrap_or_else(|| "No .onnx model selected yet...".to_string());
+
+                    egui::Frame::none()
+                        .fill(t.bg_pill)
+                        .rounding(Rounding::same(6.0))
+                        .stroke(Stroke::new(1.0_f32, t.border))
+                        .inner_margin(Margin::symmetric(10.0, 6.0))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(model_disp)
+                                    .size(12.0)
+                                    .color(if has_model {
+                                        t.text_primary
+                                    } else {
+                                        t.amber_fg
+                                    }),
+                            );
+                        });
+
+                    if ui
+                        .add_enabled(!is_busy, egui::Button::new("Browse .onnx..."))
+                        .clicked()
+                    {
+                        browse_model = true;
+                    }
+                });
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(8.0);
+
+                if ui
+                    .checkbox(
+                        &mut self.config.yolo.person_and_ball_only,
+                        RichText::new("Detect Person & Ball only (for COCO 80-class models)")
+                            .size(12.5)
+                            .color(t.text_primary),
+                    )
+                    .on_hover_text(
+                        "Automatically draws boxes for People (-> player) and Balls (-> ball). Afterwards you only need to change goalkeeper/referee classes or adjust box edges.",
+                    )
+                    .changed()
+                {
+                    settings_changed = true;
+                }
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Person / Object Conf:")
+                            .size(12.0)
+                            .color(t.text_muted),
+                    );
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut self.config.yolo.person_conf, 0.05..=0.95)
+                                .fixed_decimals(2),
+                        )
+                        .changed()
+                    {
+                        settings_changed = true;
+                    }
+                });
+
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Ball Conf (small/blurry):")
+                            .size(12.0)
+                            .color(t.text_muted),
+                    );
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut self.config.yolo.ball_conf, 0.05..=0.95)
+                                .fixed_decimals(2),
+                        )
+                        .changed()
+                    {
+                        settings_changed = true;
+                    }
+                });
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Existing boxes:").size(12.0).color(t.text_muted));
+                    if ui
+                        .radio_value(
+                            &mut self.config.yolo.replace_existing,
+                            false,
+                            "Merge (keep manual boxes)",
+                        )
+                        .changed()
+                    {
+                        settings_changed = true;
+                    }
+                    if ui
+                        .radio_value(&mut self.config.yolo.replace_existing, true, "Replace")
+                        .changed()
+                    {
+                        settings_changed = true;
+                    }
+                });
+
+                if is_busy {
+                    ui.add_space(12.0);
+                    if let Some(txt) = &self.yolo_progress_text {
+                        ui.label(RichText::new(txt).strong().size(12.0).color(t.purple));
+                    }
+                    let ratio = self.yolo_progress_ratio.unwrap_or(0.0);
+                    ui.add(
+                        egui::ProgressBar::new(ratio)
+                            .desired_height(8.0)
+                            .fill(t.purple),
+                    );
+                    ui.add_space(6.0);
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Cancel").strong().color(Color32::WHITE),
+                            )
+                            .fill(t.red_fg)
+                            .min_size(Vec2::new(100.0, 30.0)),
+                        )
+                        .clicked()
+                    {
+                        cancel_job = true;
+                    }
+                } else {
+                    ui.add_space(14.0);
+                    let can_run = has_model && total_frames > 0;
+
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                can_run && self.current_idx.is_some(),
+                                egui::Button::new(
+                                    RichText::new(format!("Current Frame [{auto_hk}]"))
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(t.purple)
+                                .rounding(Rounding::same(6.0))
+                                .min_size(Vec2::new(150.0, 32.0)),
+                            )
+                            .clicked()
+                        {
+                            run_current = true;
+                        }
+
+                        if ui
+                            .add_enabled(
+                                can_run && empty_frames > 0,
+                                egui::Button::new(
+                                    RichText::new(format!("Empty Frames ({empty_frames})"))
+                                        .color(t.text_primary),
+                                )
+                                .fill(t.bg_pill)
+                                .stroke(Stroke::new(1.0_f32, t.border))
+                                .rounding(Rounding::same(6.0))
+                                .min_size(Vec2::new(138.0, 32.0)),
+                            )
+                            .clicked()
+                        {
+                            run_empty = true;
+                        }
+
+                        if ui
+                            .add_enabled(
+                                can_run,
+                                egui::Button::new(
+                                    RichText::new(format!("All ({total_frames})"))
+                                        .color(t.text_primary),
+                                )
+                                .fill(t.bg_pill)
+                                .stroke(Stroke::new(1.0_f32, t.border))
+                                .rounding(Rounding::same(6.0))
+                                .min_size(Vec2::new(85.0, 32.0)),
+                            )
+                            .clicked()
+                        {
+                            run_all = true;
+                        }
+                    });
+                }
+            });
+
+        if let Some(ir) = win_resp {
+            ctx.move_to_top(ir.response.layer_id);
+        }
+        if !open {
+            self.show_auto_label_modal = false;
+        }
+        if settings_changed {
+            let _ = self.config.save();
+        }
+        if browse_model {
+            self.pick_onnx_model_dialog();
+        }
+        if cancel_job {
+            self.yolo_worker.cancel();
+        }
+        if run_current {
+            if let Some(cur) = self.current_idx {
+                self.dispatch_auto_label_for_indices(vec![cur]);
+                self.show_auto_label_modal = false;
+            }
+        } else if run_empty {
+            let idxs: Vec<usize> = self
+                .entries
+                .iter()
+                .enumerate()
+                .filter_map(|(i, e)| if e.boxes.is_empty() { Some(i) } else { None })
+                .collect();
+            self.dispatch_auto_label_for_indices(idxs);
+        } else if run_all {
+            let idxs: Vec<usize> = (0..self.entries.len()).collect();
+            self.dispatch_auto_label_for_indices(idxs);
+        }
+    }
+
+    fn get_hotkey_for_slot(&self, slot: HotkeySlot) -> BindableKey {
+        let hk = &self.config.hotkeys;
+        match slot {
+            HotkeySlot::DrawTool => hk.draw_tool,
+            HotkeySlot::SelectTool => hk.select_tool,
+            HotkeySlot::PanTool => hk.pan_tool,
+            HotkeySlot::AutoLabelFrame => hk.auto_label_frame,
+            HotkeySlot::ConfirmBox => hk.confirm_box,
+            HotkeySlot::DeleteBox => hk.delete_box,
+            HotkeySlot::PrevFrame => hk.prev_frame,
+            HotkeySlot::NextFrame => hk.next_frame,
+            HotkeySlot::ReviewAndNext => hk.review_and_next,
+            HotkeySlot::CopyPrevFrame => hk.copy_prev_frame,
+            HotkeySlot::PeekRawHold => hk.peek_raw_hold,
+            HotkeySlot::FitView => hk.fit_view,
+            HotkeySlot::SearchClass => hk.search_class,
+            HotkeySlot::ToggleLabels => hk.toggle_labels,
+            HotkeySlot::ToggleSpotlight => hk.toggle_spotlight,
+            HotkeySlot::ToggleTheme => hk.toggle_theme,
+            HotkeySlot::CtrlSave => hk.ctrl_save,
+            HotkeySlot::CtrlUndo => hk.ctrl_undo,
+            HotkeySlot::CtrlRedo => hk.ctrl_redo,
+            HotkeySlot::CtrlCopy => hk.ctrl_copy,
+            HotkeySlot::CtrlPaste => hk.ctrl_paste,
+        }
+    }
+
+    fn set_hotkey_for_slot(&mut self, slot: HotkeySlot, key: BindableKey) {
+        let hk = &mut self.config.hotkeys;
+        match slot {
+            HotkeySlot::DrawTool => hk.draw_tool = key,
+            HotkeySlot::SelectTool => hk.select_tool = key,
+            HotkeySlot::PanTool => hk.pan_tool = key,
+            HotkeySlot::AutoLabelFrame => hk.auto_label_frame = key,
+            HotkeySlot::ConfirmBox => hk.confirm_box = key,
+            HotkeySlot::DeleteBox => hk.delete_box = key,
+            HotkeySlot::PrevFrame => hk.prev_frame = key,
+            HotkeySlot::NextFrame => hk.next_frame = key,
+            HotkeySlot::ReviewAndNext => hk.review_and_next = key,
+            HotkeySlot::CopyPrevFrame => hk.copy_prev_frame = key,
+            HotkeySlot::PeekRawHold => hk.peek_raw_hold = key,
+            HotkeySlot::FitView => hk.fit_view = key,
+            HotkeySlot::SearchClass => hk.search_class = key,
+            HotkeySlot::ToggleLabels => hk.toggle_labels = key,
+            HotkeySlot::ToggleSpotlight => hk.toggle_spotlight = key,
+            HotkeySlot::ToggleTheme => hk.toggle_theme = key,
+            HotkeySlot::CtrlSave => hk.ctrl_save = key,
+            HotkeySlot::CtrlUndo => hk.ctrl_undo = key,
+            HotkeySlot::CtrlRedo => hk.ctrl_redo = key,
+            HotkeySlot::CtrlCopy => hk.ctrl_copy = key,
+            HotkeySlot::CtrlPaste => hk.ctrl_paste = key,
+        }
+    }
+
+    fn apply_hotkey_rebind(&mut self, target_slot: HotkeySlot, new_key: BindableKey) {
+        let old_key = self.get_hotkey_for_slot(target_slot);
+        if old_key == new_key {
+            return;
+        }
+
+        const SINGLE_SLOTS: &[HotkeySlot] = &[
+            HotkeySlot::DrawTool,
+            HotkeySlot::SelectTool,
+            HotkeySlot::PanTool,
+            HotkeySlot::AutoLabelFrame,
+            HotkeySlot::ConfirmBox,
+            HotkeySlot::DeleteBox,
+            HotkeySlot::PrevFrame,
+            HotkeySlot::NextFrame,
+            HotkeySlot::ReviewAndNext,
+            HotkeySlot::CopyPrevFrame,
+            HotkeySlot::PeekRawHold,
+            HotkeySlot::FitView,
+            HotkeySlot::SearchClass,
+            HotkeySlot::ToggleLabels,
+            HotkeySlot::ToggleSpotlight,
+            HotkeySlot::ToggleTheme,
+        ];
+        const CTRL_SLOTS: &[HotkeySlot] = &[
+            HotkeySlot::CtrlSave,
+            HotkeySlot::CtrlUndo,
+            HotkeySlot::CtrlRedo,
+            HotkeySlot::CtrlCopy,
+            HotkeySlot::CtrlPaste,
+        ];
+
+        let peer_group = if CTRL_SLOTS.contains(&target_slot) {
+            CTRL_SLOTS
+        } else {
+            SINGLE_SLOTS
+        };
+
+        for &peer in peer_group {
+            if peer != target_slot && self.get_hotkey_for_slot(peer) == new_key {
+                self.set_hotkey_for_slot(peer, old_key);
+            }
+        }
+        self.set_hotkey_for_slot(target_slot, new_key);
+        let _ = self.config.save();
+    }
+
+    fn render_hotkeys_modal(&mut self, ctx: &Context) {
+        if !self.show_hotkeys_modal {
+            return;
+        }
+        let t = self.theme();
+        let screen = ctx.screen_rect();
+
+        egui::Area::new(Id::new("lrs_hotkeys_backdrop"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .interactable(true)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter()
+                    .rect_filled(rect, Rounding::ZERO, Color32::from_black_alpha(115));
+            });
+
+        let mut open = self.show_hotkeys_modal;
+        let mut reset_defaults = false;
+
+        let rows: &[(HotkeySlot, &str, bool)] = &[
+            (HotkeySlot::DrawTool, "Draw Bounding Box Tool", false),
+            (HotkeySlot::SelectTool, "Select / Edit Box Tool", false),
+            (HotkeySlot::PanTool, "Pan / Hand Tool", false),
+            (HotkeySlot::AutoLabelFrame, "Auto Label Current Frame (YOLO)", false),
+            (HotkeySlot::ConfirmBox, "Confirm Selected Box & Deselect", false),
+            (HotkeySlot::DeleteBox, "Delete Selected Box", false),
+            (HotkeySlot::PrevFrame, "Previous Frame (Left Arrow also works)", false),
+            (HotkeySlot::NextFrame, "Next Frame (Right Arrow also works)", false),
+            (HotkeySlot::ReviewAndNext, "Mark Reviewed & Next Frame", false),
+            (HotkeySlot::CopyPrevFrame, "Copy Boxes from Previous Frame", false),
+            (HotkeySlot::PeekRawHold, "Hold to Hide All Boxes (Peek Raw Image)", false),
+            (HotkeySlot::FitView, "Reset Zoom & Pan to Fit", false),
+            (HotkeySlot::SearchClass, "Quick Search Class (>9 classes)", false),
+            (HotkeySlot::ToggleLabels, "Toggle Show All Labels", false),
+            (HotkeySlot::ToggleSpotlight, "Toggle Spotlight Focus", false),
+            (HotkeySlot::ToggleTheme, "Toggle Dark / Light Mode", false),
+            (HotkeySlot::CtrlSave, "Save All Progress", true),
+            (HotkeySlot::CtrlUndo, "Undo Last Box Action", true),
+            (HotkeySlot::CtrlRedo, "Redo Undone Action", true),
+            (HotkeySlot::CtrlCopy, "Copy Selected Box / Frame", true),
+            (HotkeySlot::CtrlPaste, "Paste Box(es)", true),
+        ];
+
+        let win_resp = egui::Window::new("Settings — Customize Keyboard Shortcuts")
+            .collapsible(false)
+            .resizable(true)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .default_size(Vec2::new(490.0, 490.0))
+            .frame(
+                egui::Frame::window(&ctx.style())
+                    .fill(t.bg_panel)
+                    .rounding(Rounding::same(10.0))
+                    .stroke(Stroke::new(1.0_f32, t.border))
+                    .inner_margin(Margin::same(16.0)),
+            )
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(
+                        "Click any shortcut button, then press a new key to rebind (keys 1-9 are reserved for classes 1-9).",
+                    )
+                    .size(11.8)
+                    .color(t.text_muted),
+                );
+                ui.add_space(8.0);
+
+                ScrollArea::vertical()
+                    .id_salt("lrs_hotkeys_scroll")
+                    .max_height(370.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for &(slot, desc, is_ctrl) in rows {
+                            let is_listening = self.rebinding_slot == Some(slot);
+                            let cur_key = self.get_hotkey_for_slot(slot);
+                            let key_str = if is_listening {
+                                "Press key... [Esc]".to_string()
+                            } else if is_ctrl {
+                                format!("Ctrl + {}", cur_key.label())
+                            } else {
+                                cur_key.label().to_string()
+                            };
+
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(desc).size(12.5).color(t.text_primary),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let btn = egui::Button::new(
+                                        RichText::new(key_str)
+                                            .monospace()
+                                            .strong()
+                                            .size(12.0)
+                                            .color(if is_listening {
+                                                Color32::WHITE
+                                            } else {
+                                                t.purple
+                                            }),
+                                    )
+                                    .fill(if is_listening {
+                                        t.purple
+                                    } else {
+                                        t.purple_soft
+                                    })
+                                    .stroke(Stroke::new(1.0_f32, t.purple_border))
+                                    .rounding(Rounding::same(6.0))
+                                    .min_size(Vec2::new(128.0, 26.0));
+
+                                    if ui.add(btn).clicked() {
+                                        self.rebinding_slot = if is_listening {
+                                            None
+                                        } else {
+                                            Some(slot)
+                                        };
+                                    }
+                                });
+                            });
+                            ui.add_space(3.0);
+                        }
+                    });
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .button("Reset to Defaults")
+                        .on_hover_text("Restore all default keyboard shortcuts")
+                        .clicked()
+                    {
+                        reset_defaults = true;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Done").strong().color(Color32::WHITE),
+                                )
+                                .fill(t.green_solid)
+                                .min_size(Vec2::new(80.0, 30.0)),
+                            )
+                            .clicked()
+                        {
+                            self.show_hotkeys_modal = false;
+                            self.rebinding_slot = None;
+                        }
+                    });
+                });
+            });
+
+        if let Some(ir) = win_resp {
+            ctx.move_to_top(ir.response.layer_id);
+        }
+        if !open {
+            self.show_hotkeys_modal = false;
+            self.rebinding_slot = None;
+        }
+        if reset_defaults {
+            self.config.hotkeys = HotkeyBindings::default();
+            self.rebinding_slot = None;
+            let _ = self.config.save();
+        }
+    }
 }
 
 impl eframe::App for LabelRsApp {
@@ -4808,6 +5558,7 @@ impl eframe::App for LabelRsApp {
         }
 
         self.poll_decoded_images(ctx);
+        self.poll_yolo_events();
         self.handle_drag_and_drop(ctx);
         self.handle_keyboard_shortcuts(ctx);
 
@@ -4817,6 +5568,8 @@ impl eframe::App for LabelRsApp {
         self.render_right_tool_rail(ctx);
         self.render_center_canvas(ctx);
         self.render_class_manager_modal(ctx);
+        self.render_auto_label_modal(ctx);
+        self.render_hotkeys_modal(ctx);
         self.render_export_modal(ctx);
         self.render_drop_hover_overlay(ctx);
     }
@@ -4834,10 +5587,6 @@ impl eframe::App for LabelRsApp {
         }
     }
 }
-
-// ----------------------------------------------------------------------------
-// Theme Visuals & Crisp Vector Icons
-// ----------------------------------------------------------------------------
 
 fn apply_theme_visuals(ctx: &Context, dark_mode: bool) {
     let t = ThemePalette::get(dark_mode);

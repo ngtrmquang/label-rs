@@ -12,8 +12,6 @@ use crate::io::yolo::{
 use crate::model::{ClassDef, ImageEntry, SavedImageRecord, WorkspaceProgressFile};
 use crate::presets::{futsal_preset, palette_color};
 
-/// Dataset-local workspace progress file (stores boxes, review status, and project class schema).
-/// Global app settings (`dark_mode`, `touchpad_pan`, `recent_projects`) live in OS `AppConfig`.
 pub const WORKSPACE_SAVE_FILENAME: &str = ".label_rs_workspace.json";
 
 pub struct LoadedDataset {
@@ -40,9 +38,6 @@ pub fn is_yaml_file(path: &Path) -> bool {
     matches!(ext.to_ascii_lowercase().as_str(), "yaml" | "yml")
 }
 
-/// Scans folders / image files, loads matching YOLO `.txt` labels, resolves project classes from
-/// `.label_rs_workspace.json` or `data.yaml` (or `fallback_classes`), and auto-adds placeholder
-/// classes for any higher class IDs discovered in `.txt` files so zero boxes are ever lost.
 pub fn load_dataset_from_paths(
     paths: &[PathBuf],
     fallback_classes: &[ClassDef],
@@ -159,7 +154,6 @@ pub fn load_dataset_from_paths(
         entries.push(entry);
     }
 
-    // Ensure every class_id present in loaded `.txt` labels has a ClassDef entry
     let known_ids: HashSet<u32> = classes.iter().map(|c| c.id).collect();
     for id in discovered_ids {
         if !known_ids.contains(&id) {
@@ -304,8 +298,6 @@ pub fn sync_single_entry_yolo_label(
     Ok(Some(target_path))
 }
 
-/// Atomically persists dataset-specific workspace state (`.label_rs_workspace.json`)
-/// AND writes live YOLO `.txt` label backups on disk.
 pub fn save_workspace_progress(
     root_dir: Option<&Path>,
     entries: &mut [ImageEntry],
@@ -404,7 +396,7 @@ mod tests {
         )
         .unwrap();
         fs::write(imgs.join("site_01.jpg"), b"jpg").unwrap();
-        // Label file contains ID 0 and an undocumented ID 5 -> must keep ID 5 as `class_5`
+
         fs::write(
             lbls.join("site_01.txt"),
             "0 0.5 0.5 0.2 0.2\n5 0.3 0.3 0.1 0.1\n",

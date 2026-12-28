@@ -4,17 +4,14 @@ use std::path::PathBuf;
 use egui::{Color32, CursorIcon, Pos2, Rect};
 use serde::{Deserialize, Serialize};
 
-/// Maximum undo/redo snapshots retained per image.
 const MAX_HISTORY_STEPS: usize = 64;
 
-/// Minimum normalized bounding-box span so exported `{:.6}` values never round to `0.000000`.
 pub const MIN_NORM_SPAN: f32 = 1e-5;
 
 fn default_true() -> bool {
     true
 }
 
-/// Dynamic user-configurable object class definition.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClassDef {
     pub id: u32,
@@ -39,7 +36,6 @@ impl ClassDef {
         Color32::from_rgb(self.color[0], self.color[1], self.color[2])
     }
 
-    /// Automatically chooses dark vs white label text based on perceptual luminance.
     #[inline]
     pub fn pill_text_color(&self) -> Color32 {
         let lum = 0.299 * (self.color[0] as f32)
@@ -65,7 +61,6 @@ impl ClassDef {
     }
 }
 
-/// Named reusable preset of classes (built-in or user-saved).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClassPreset {
     pub name: String,
@@ -74,7 +69,6 @@ pub struct ClassPreset {
     pub classes: Vec<ClassDef>,
 }
 
-/// Normalized YOLO bounding box (`[0.0, 1.0]` center + size) referencing a dynamic `class_id`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct BBox {
     pub class_id: u32,
@@ -185,14 +179,12 @@ impl BBox {
     }
 }
 
-/// Clipboard buffer for `Ctrl+C` / `Ctrl+V` bounding-box copying across or within frames.
 #[derive(Debug, Clone, Default)]
 pub struct BoxClipboard {
     pub boxes: Vec<BBox>,
     pub source_frame_idx: Option<usize>,
 }
 
-/// 8-way resize handles on a selected bounding box.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResizeHandle {
     NorthWest,
@@ -311,7 +303,6 @@ pub enum ExportFilter {
     ReviewedOnly,
 }
 
-/// Per-image state with full Undo (`Ctrl+Z`) and Redo (`Ctrl+Y` / `Ctrl+Shift+Z`) stacks.
 #[derive(Debug, Clone)]
 pub struct ImageEntry {
     pub image_path: PathBuf,
@@ -346,13 +337,11 @@ impl ImageEntry {
         }
     }
 
-    /// Captures `self.boxes` before an edit and clears `redo_stack`.
     pub fn push_undo_snapshot(&mut self) {
         let snapshot = self.boxes.clone();
         self.push_custom_undo_snapshot(snapshot);
     }
 
-    /// Pushes an explicit pre-drag snapshot onto `undo_stack` and clears `redo_stack`.
     pub fn push_custom_undo_snapshot(&mut self, snapshot: Vec<BBox>) {
         self.redo_stack.clear();
         if self.undo_stack.last() == Some(&snapshot) {
@@ -364,7 +353,6 @@ impl ImageEntry {
         self.undo_stack.push(snapshot);
     }
 
-    /// Undoes the last edit, pushing current state onto `redo_stack`.
     pub fn undo(&mut self) -> bool {
         let Some(prev) = self.undo_stack.pop() else {
             return false;
@@ -377,7 +365,6 @@ impl ImageEntry {
         true
     }
 
-    /// Redoes the most recently undone edit (`Ctrl+Y` / `Ctrl+Shift+Z`).
     pub fn redo(&mut self) -> bool {
         let Some(next) = self.redo_stack.pop() else {
             return false;
@@ -391,7 +378,6 @@ impl ImageEntry {
     }
 }
 
-/// Dynamic Class Schema mutations that keep all `ImageEntry` bounding boxes synchronized.
 pub fn change_or_swap_class_id(
     classes: &mut Vec<ClassDef>,
     entries: &mut [ImageEntry],
@@ -406,7 +392,7 @@ pub fn change_or_swap_class_id(
     };
 
     if let Some(dst_pos) = classes.iter().position(|c| c.id == new_id) {
-        // Swap IDs between the two classes and swap box IDs across all frames
+
         classes[src_pos].id = new_id;
         classes[dst_pos].id = old_id;
 
@@ -444,7 +430,6 @@ pub fn change_or_swap_class_id(
     true
 }
 
-/// Compacts class IDs sequentially into `0..N-1` while remapping all bounding boxes across `entries`.
 pub fn compact_class_ids_sequential(classes: &mut Vec<ClassDef>, entries: &mut [ImageEntry]) -> bool {
     classes.sort_by_key(|c| c.id);
     let mut remap = BTreeMap::new();
@@ -476,15 +461,12 @@ pub fn compact_class_ids_sequential(classes: &mut Vec<ClassDef>, entries: &mut [
     true
 }
 
-/// Serializable per-image record persisted to `.label_rs_workspace.json` inside each dataset folder.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SavedImageRecord {
     pub status: ReviewStatus,
     pub boxes: Vec<BBox>,
 }
 
-/// Dataset-local workspace file (`.label_rs_workspace.json`) storing project classes & box progress.
-/// Note: global settings (`dark_mode`, `touchpad_pan`, `recent_projects`) live in OS `AppConfig`!
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspaceProgressFile {
     pub version: u32,
@@ -533,7 +515,6 @@ mod tests {
         assert!(entry.redo());
         assert_eq!(entry.boxes.len(), 1);
 
-        // Undo again, then make a brand-new edit -> redo_stack must clear
         assert!(entry.undo());
         let b2 = BBox::from_corners_norm(2, 0.4, 0.4, 0.6, 0.6).unwrap();
         entry.push_undo_snapshot();
@@ -565,7 +546,6 @@ mod tests {
         assert_eq!(classes[1].id, 1);
         assert_eq!(classes[1].name, "ball");
 
-        // Box 0 (was ball=0) is now ball=1; Box 1 (was player=1) is now player=0
         assert_eq!(entries[0].boxes[0].class_id, 1);
         assert_eq!(entries[0].boxes[1].class_id, 0);
     }

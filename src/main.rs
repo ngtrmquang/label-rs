@@ -5,6 +5,7 @@ mod config;
 mod io;
 mod model;
 mod presets;
+mod yolo_infer;
 
 use std::path::PathBuf;
 use std::sync::Arc;
